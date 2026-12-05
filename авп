@@ -2299,42 +2299,26 @@ local function tick_aa(now, side, manualMode)
     end
 end
 -- ============================================================
--- AI PEEK MODULE (FINAL WORKING VERSION)
+-- AI PEEK MODULE
 -- ============================================================
 local PK = {
-    active = false, phase = "scan",
-    vHome = nil, vGoal = nil, vTarget = nil, vStrong = false,
-    lastKey = false, rescanAt = 0, visUntil = 0,
-    t0 = 0, exposedAt = nil, hp0 = 100, footOff = 2.5, eyeOff = Vector3.new(0, 1.5, 0),
-    label = nil, nameT = 0, vName = nil, aimEnt = nil, enemies = {}
+    active = false, phase = "idle",
+    vHome = nil, vGoal = nil, vTarget = nil, vHb = "head", vName = nil,
+    vStrong = false, vDmg = 0, vLethal = false,
+    lastKey = false, rescanAt = 0, cool = 0,
+    t0 = 0, tmax = 1, backAt = 0, exposedAt = nil, hp0 = 100,
+    eyeOff = Vector3.new(0, 1.5, 0), floorOff = Vector3.new(0, -3, 0), bodyH = 5.3,
+    label = nil, scan = nil, shot = false, hit = false,
+    lineT = 0, line = nil, dbgT = 0, derr = false,
 }
 
-function PK.finish(hum, silent)
-    PK.active = false
-    PK.phase = "scan"
-    if hum then 
-        pcall(hum.Move, hum, Vector3.new(0, 0, 0), false) 
-    end
-    if not silent then 
-        PK.vGoal = nil 
-    end
+function PK.alive(e)
+    if e == nil then return false end
+    local ok, a = pcall(entity.is_alive, e)
+    return ok and a == true
 end
 
-local function pk_keydown()
-    if not UI.pkEnabled:get() then return false end
-    local ok, val = pcall(UI.pkKey.get, UI.pkKey)
-    if not ok then return false end
-    
-    -- Обработка как Toggle (boolean), так и Key (string)
-    if type(val) == "boolean" then return val end
-    if type(val) == "string" and val ~= "" then 
-        if val == "Always" then return true end
-        return input.is_key_down(val) 
-    end
-    return false
-end
-
-local function pk_humanoid()
+function PK.humanoid()
     local ok, lp = pcall(entity.get_local_player)
     if not ok or not lp or not lp.Character then return nil end
     local hum = lp.Character:FindFirstChildOfClass("Humanoid")
@@ -2342,226 +2326,281 @@ local function pk_humanoid()
     return hum
 end
 
-local function pk_eval(P, enemies)
-    local eye = P + PK.eyeOff
-    local best, seen, bestWb, bestFrac, hidden = 0, 0, false, 0, true
-    local dmgE, fracE = nil, nil
-    for _, e in ipairs(enemies) do
-        if pcall(entity.is_alive, e) then
-            local okH, hp = pcall(entity.get_player_hitbox_position, e, "head")
-            if okH and typeof(hp) == "Vector3" then
-                -- Видим ли мы врага
-                local okT, fr = pcall(trace.line, eye, hp)
-                if okT and type(fr) == "number" then
-                    if fr > bestFrac then bestFrac, fracE = fr, e end
-                    if fr >= 0.99 then seen = seen + 1 end
-                end
-                
-                -- Видит ли враг нас из этой точки
-                local okE, eEye = pcall(client.eye_position, e)
-                if not okE or not eEye then 
-                    local okHp, eHp = pcall(entity.get_player_hitbox_position, e, "head")
-                    if okHp then eEye = eHp end 
-                end
-                if eEye then
-                    local okT2, fr2 = pcall(trace.line, eEye, eye)
-                    if okT2 and type(fr2) == "number" and fr2 >= 0.99 then
-                        hidden = false 
-                    end
-                end
-
-                local okD, dmg, isWb = pcall(rage.get_damage, eye, e, "head")
-                if okD and type(dmg) == "number" and dmg > best then 
-                    best, bestWb, dmgE = dmg, isWb == true, e 
-                end
-            end
-        end
+function PK.keydown()
+    if not UI.pkEnabled:get() then return false end
+    local ok, val = pcall(UI.pkKey.get, UI.pkKey)
+    if not ok then return false end
+    if type(val) == "boolean" then return val end
+    if type(val) == "number" then return val ~= 0 end
+    if type(val) == "string" and val ~= "" then
+        if val == "Always" then return true end
+        return input.is_key_down(val)
     end
-    return best, seen, bestWb, bestFrac, dmgE or fracE, hidden
+    return false
 end
 
-function PK.plan(root)
+function PK.flat(a, b)
+    return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
+end
+
+-- смещение глаз и пола относительно "root", что бы getLocalRootPos ни возвращал
+function PK.calibrate(root)
+    local eye = getEyePos()
+    if eye then
+        local oy = eye.Y - root.Y
+        if oy > 0.3 and oy < 6 then PK.eyeOff = Vector3.new(0, oy, 0) end
+    end
+    local ok, fr, _, hp = pcall(trace.line, root + Vector3.new(0, 0.2, 0), root - Vector3.new(0, 12, 0))
+    if ok and type(fr) == "number" and fr < 1 and typeof(hp) == "Vector3" then
+        PK.floorOff = Vector3.new(0, hp.Y - root.Y, 0)
+    else
+        PK.floorOff = Vector3.new(0, -3, 0)
+    end
+    PK.bodyH = clamp(PK.eyeOff.Y - PK.floorOff.Y + 0.7, 4, 7)
+end
+
+function PK.groundOk(P)
+    local a = P + PK.floorOff + Vector3.new(0, 1.0, 0)
+    local ok, fr = pcall(trace.line, a, a - Vector3.new(0, 3.0, 0))
+    return ok and type(fr) == "number" and fr < 1
+end
+
+function PK.pathOk(root, P)
+    local k = PK.floorOff + Vector3.new(0, 1.2, 0)
+    local ok1, f1 = pcall(trace.line, root + k, P + k)
+    local ok2, f2 = pcall(trace.line, root + PK.eyeOff, P + PK.eyeOff)
+    return ok1 and ok2 and type(f1) == "number" and type(f2) == "number" and f1 >= 0.99 and f2 >= 0.99
+end
+
+function PK.enemies(root)
+    local out = {}
     local ok, list = pcall(entity.get_enemies)
-    if not ok or type(list) ~= "table" then return nil end
-    local enemies = {}
-    for _, e in ipairs(list) do
-        if pcall(entity.is_alive, e) then enemies[#enemies + 1] = e end
-    end
-    if #enemies == 0 then return nil end
-
-    local okT, tg = pcall(rage.get_target)
-    local priority = (okT and type(tg) == "table" and tg.player) or nil
-    if priority then
-        local stillAlive = false
-        for _, e in ipairs(enemies) do if e == priority then stillAlive = true; break end end
-        if not stillAlive then priority = nil end
-    end
-    PK.enemies = priority and { priority } or enemies
-
-    local foe = nil
-    if priority then
-        local okH, hp = pcall(entity.get_player_hitbox_position, priority, "head")
-        if okH and typeof(hp) == "Vector3" then foe = hp end
-    end
-    foe = foe or getNearestEnemyPos(root)
-    if not foe then return nil end
-
-    local fwd = Vector3.new(foe.X - root.X, 0, foe.Z - root.Z).Unit
-    local right = fwd:Cross(Vector3.new(0, 1, 0))
-    local maxD = UI.pkDist:get() or 10
-    local minDmg = UI.pkMinDmg:get() or 40
-    local up = Vector3.new(0, 1, 0)
-    
-    local best, bestScore = nil, -math.huge
-    for _, sd in ipairs({ "L", "R" }) do
-        local vec = (sd == "L") and (right * -1) or right
-        for i = 0, math.floor(maxD / 0.5) do 
-            local dist = i * 0.5
-            local P = root + vec * dist
-            
-            local okH, frH = pcall(trace.line, root + up, P + up)
-            local okK, frK = pcall(trace.line, root - up, P - up)
-            if dist > 0 and not (okH and okK and frH >= 0.99 and frK >= 0.99) then break end
-            
-            local dmg, seen, wb, frac, who, hidden = pk_eval(P, PK.enemies)
-            
-            local isLethal = dmg >= 90
-            local timing_ok = false
-            if who then
-                local pitch, yaw = entity.get_player_angles_deg(who)
-                local e_pos = entity.get_player_position(who)
-                if yaw and e_pos then
-                    local dir = root - e_pos
-                    local my_yaw = math.deg(math.atan2(-dir.X, -dir.Z))
-                    if math.abs(wrap180(my_yaw - yaw)) > 60 then timing_ok = true end
+    if ok and type(list) == "table" then
+        for _, e in ipairs(list) do
+            if PK.alive(e) then
+                local okH, hp = pcall(entity.get_player_hitbox_position, e, "head")
+                if okH and typeof(hp) == "Vector3" then
+                    out[#out + 1] = { e = e, head = hp, d = (hp - root).Magnitude }
                 end
             end
-            
-            -- Условие "Убить и не умереть" (Скрытая точка / Тайминг / Летальный урон)
-            local score = -math.huge
-            if isLethal and (hidden or timing_ok or dist < 3) then
-                score = 1000 + dmg - dist * 2
-            elseif dmg > 0 and hidden then
-                score = 500 + dmg - dist * 2 
-            end
-            
-            if score > bestScore then
-                bestScore = score
-                best = { side = sd, pos = P, dmg = dmg, wb = wb, strong = dmg >= minDmg, who = who }
-            end
         end
     end
-    
-    if best and bestScore > 0 then return best.side, best.pos, best.dmg, best.wb, best.strong, best.who end
-    return nil
+    local okT, tg = pcall(rage.get_target)
+    if okT and type(tg) == "table" and tg.player then
+        for _, x in ipairs(out) do
+            if x.e == tg.player then return { x } end
+        end
+    end
+    table.sort(out, function(a, b) return a.d < b.d end)
+    while #out > 2 do table.remove(out) end
+    return out
 end
 
-function PK.begin(now, keepHome)
-    local root = getLocalRootPos()
-    if not root then return end
-    
-    local side, goal, pdmg, pwb, strong, who = PK.plan(root)
-    
-    -- ФИКС: vHome обновляется ТОЛЬКО при первом нажатии, не при рескане
-    if not keepHome or not PK.vHome then
-        PK.vHome = root
-        -- ФИКС: Автопоиск реальной высоты пола через луч вниз
-        local ok, frac, ent, hitPos = pcall(trace.line, root, root - Vector3.new(0, 10, 0))
-        if ok and hitPos and typeof(hitPos) == "Vector3" then
-            PK.floorY = hitPos.Y
-        else
-            PK.floorY = root.Y - 2.5
+-- урон из точки P (по голове, при нехватке по груди) + смертельность
+function PK.eval(P, list, minDmg)
+    local eye = P + PK.eyeOff
+    local bd, bx, bwb, bl, bhb, bsc = 0, nil, false, false, "head", 0
+    for _, x in ipairs(list) do
+        local hpv = 100
+        local okh, h = pcall(entity.get_player_health, x.e)
+        if okh and type(h) == "number" and h > 0 then hpv = h end
+        local dmg, wb, hb = 0, false, "head"
+        local okD, d, isWb = pcall(rage.get_damage, eye, x.e, "head")
+        if okD and type(d) == "number" then dmg, wb = d, isWb == true end
+        if dmg < minDmg then
+            local okC, c, wbc = pcall(rage.get_damage, eye, x.e, "chest")
+            if okC and type(c) == "number" and c > dmg then dmg, wb, hb = c, wbc == true, "chest" end
         end
+        local lethal = dmg >= hpv
+        local sc = dmg + (lethal and 100 or 0)
+        if sc > bsc then bd, bx, bwb, bl, bhb, bsc = dmg, x, wb, lethal, hb, sc end
     end
-    
-    PK.vGoal = goal
-    PK.vStrong = strong
-    PK.vTarget = who
-    PK.aimEnt = who
-    PK.visUntil = now + 2
+    return bd, bx, bwb, bl, bhb
+end
 
-    if goal then
-        PK.active = true
-        PK.phase = "out"
-        PK.t0 = now
-        PK.exposedAt = nil
-        PK.hp0 = 100
-        local okLp, lp = pcall(entity.get_local_player)
-        if okLp and lp and lp.Character then
-            local hum = lp.Character:FindFirstChildOfClass("Humanoid")
-            if hum then PK.hp0 = hum.Health end
+function PK.hiddenFrom(P, x)
+    local ok, fr = pcall(trace.line, x.head, P + PK.eyeOff)
+    return ok and type(fr) == "number" and fr < 0.99
+end
+
+function PK.consider(s, P, dist)
+    local dmg, x, wb, lethal, hb = PK.eval(P, s.list, s.minDmg)
+    x = x or s.list[1]
+    if not x then return end
+    if dmg >= s.minDmg or lethal then
+        local sc = dmg + (lethal and 300 or 0) - dist * 4
+        if PK.hiddenFrom(P, x) then sc = sc + 40 end
+        if sc > s.bestSc then
+            s.bestSc = sc
+            s.best = { pos = P, dmg = dmg, wb = wb, lethal = lethal, who = x.e, hb = hb, strong = true }
+        end
+    elseif s.blind then
+        local okT, fr = pcall(trace.line, P + PK.eyeOff, x.head)
+        if okT and type(fr) == "number" then
+            local sc = fr * 100 - dist * 2
+            if sc > s.blindSc then
+                s.blindSc = sc
+                s.blindBest = { pos = P, dmg = dmg, wb = wb, lethal = false, who = x.e, hb = "head", strong = false }
+            end
         end
     end
+end
+
+function PK.scanStart(root)
+    local list = PK.enemies(root)
+    if #list == 0 then PK.scan = nil; return end
+    PK.calibrate(root)
+    local s = {
+        i = 0, root = root, list = list, best = nil, bestSc = -math.huge,
+        blind = UI.pkBlind:get() == true, blindBest = nil, blindSc = 20,
+        minDmg = UI.pkMinDmg:get() or 40, maxD = UI.pkDist:get() or 10,
+    }
+    PK.scan = s
+    PK.consider(s, root, 0)   -- стоять на месте тоже вариант
+end
+
+-- одно направление за тик, чтобы не было просадок fps
+function PK.scanStep(s)
+    local ang = math.rad(s.i * 45)
+    local dir = Vector3.new(math.cos(ang), 0, math.sin(ang))
+    local step = 1.5
+    for k = 1, math.floor(s.maxD / step) do
+        local dist = k * step
+        local P = s.root + dir * dist
+        if not PK.pathOk(s.root, P) then break end
+        if PK.groundOk(P) then PK.consider(s, P, dist) end
+    end
+    s.i = s.i + 1
+    return s.i >= 8
+end
+
+function PK.dmgNow(e, hb)
+    local eye = getEyePos()
+    if not eye or not e then return 0 end
+    local ok, d = pcall(rage.get_damage, eye, e, hb or "head")
+    return (ok and type(d) == "number") and d or 0
+end
+
+function PK.go(hum, root, target)
+    pcall(hum.MoveTo, hum, target)
+    local d = Vector3.new(target.X - root.X, 0, target.Z - root.Z)
+    if d.Magnitude > 0.05 then pcall(hum.Move, hum, d.Unit, false) end
+end
+
+function PK.toBack(now)
+    PK.phase = "back"
+    PK.backAt = now
+end
+
+function PK.finish(hum)
+    PK.active, PK.phase = false, "idle"
+    PK.vGoal, PK.vTarget, PK.line = nil, nil, nil
+    PK.cool = clock() + 0.8
+    if hum then pcall(hum.Move, hum, Vector3.new(0, 0, 0), false) end
+end
+
+function PK.startPeek(now, best, root, hum)
+    PK.vHome = root
+    PK.vGoal, PK.vTarget, PK.vHb = best.pos, best.who, best.hb or "head"
+    PK.vStrong, PK.vDmg, PK.vLethal = best.strong == true, best.dmg or 0, best.lethal == true
+    PK.vName = nil
+    local okN, nm = pcall(entity.get_player_name, best.who)
+    if okN and type(nm) == "string" and nm ~= "" then PK.vName = nm end
+    PK.active, PK.phase = true, "out"
+    PK.t0, PK.exposedAt, PK.shot, PK.hit, PK.line = now, nil, false, false, nil
+    PK.hp0 = hum.Health
+    -- Auto-Stop мог обнулить скорость: возвращаем, иначе персонаж не пойдёт
+    if isStopping then hum.WalkSpeed = walkSpeedOrig; isStopping = false end
+    local spd = hum.WalkSpeed
+    if type(spd) ~= "number" or spd < 6 then spd = 16 end
+    PK.tmax = math.max((UI.pkMaxMs:get() or 600) / 1000, PK.flat(root, best.pos) / spd + 0.35)
+    if now - PK.dbgT > 1 then
+        PK.dbgT = now
+        print(string.format("[PEEK] out: dmg=%.0f%s dist=%.1f who=%s ws=%.0f",
+            PK.vDmg, PK.vLethal and " KILL" or "", PK.flat(root, best.pos), tostring(PK.vName), spd))
+    end
+end
+
+function PK.onHit() PK.hit = true end
+
+function PK.reset()
+    PK.finish(PK.humanoid())
+    PK.vHome, PK.scan = nil, nil
+    if PK.label then pcall(function() PK.label:Remove() end); PK.label = nil end
 end
 
 function PK.tick(now)
-    local on = pk_keydown()
-    
-    if not on then
-        if PK.active then PK.finish(nil, false) end
-        if not PK.active and now > (PK.visUntil or 0) then PK.vHome, PK.vGoal = nil, nil end
-        PK.lastKey = on
+    local on = PK.keydown()
+    local hum = PK.humanoid()
+    local root = getLocalRootPos()
+
+    if not hum or not root then
+        if PK.active then PK.finish(hum) end
+        PK.scan, PK.vHome, PK.lastKey = nil, nil, on
         return
     end
 
-    local hum = pk_humanoid()
-
-    if not PK.lastKey then
-        PK.begin(now, false) -- Первое нажатие: vHome фиксируется
-        PK.rescanAt = now + 2
-    elseif not PK.active and now >= (PK.rescanAt or 0) then
-        PK.begin(now, true) -- Рескан: vHome НЕ двигается
-        PK.rescanAt = now + 2
+    if not on then
+        if not PK.active then
+            PK.scan, PK.vHome, PK.vGoal, PK.vTarget, PK.line = nil, nil, nil, nil, nil
+            PK.lastKey = false
+            return
+        end
+        if PK.phase ~= "back" then PK.toBack(now) end   -- выключили ключ: просто возвращаемся
     end
     PK.lastKey = on
 
-    if not hum then
-        if PK.active then PK.finish(nil, true) end
+    -- ---------- ищем точку ----------
+    if not PK.active then
+        PK.vHome = root
+        local s = PK.scan
+        if s then
+            if PK.flat(root, s.root) > 2 then
+                PK.scan = nil
+            elseif not isVSlow() then
+                if PK.scanStep(s) then
+                    PK.scan = nil
+                    local best = s.best or (s.blind and s.blindBest) or nil
+                    if best then PK.startPeek(now, best, root, hum) else PK.cool = now + 0.4 end
+                end
+            end
+        elseif now >= PK.cool and now >= PK.rescanAt then
+            PK.rescanAt = now + 0.6
+            PK.scanStart(root)
+        end
         return
     end
-    if not PK.active then return end
-    
-    local root = getLocalRootPos()
-    if not root then return end
 
+    -- ---------- пик ----------
     if PK.phase == "out" then
-        local d = (PK.vGoal - root).Magnitude
-        if d > 0.5 then
-            pcall(hum.MoveTo, hum, PK.vGoal)
-        end
-        
-        local timeout = (now - PK.t0) > (UI.pkMaxMs:get() or 600) / 1000
-        
-        if not PK.exposedAt then
-            local dmg = pk_eval(root, PK.enemies)
-            if dmg >= (UI.pkMinDmg:get() or 40) or d < 0.5 then
-                PK.exposedAt = now
-                pcall(aa.unchoke) 
-            end
-        end
-        
-        local hurt = (PK.hp0 - hum.Health) >= (UI.pkAbortHp:get() or 30)
-        if hurt or timeout or (PK.exposedAt and now - PK.exposedAt > 0.2) then
-            PK.phase = "back"
-        end
-    else
-        local d = (PK.vHome - root).Magnitude
-        if d > 0.5 then
-            pcall(hum.MoveTo, hum, PK.vHome)
+        if not PK.alive(PK.vTarget) then
+            PK.toBack(now)                                   -- враг убит: домой, без новых целей
         else
-            PK.finish(hum) 
+            local g = PK.vGoal
+            local dv = PK.flat(root, g)
+            if dv > 0.4 then PK.go(hum, root, g) end
+            if not PK.exposedAt then
+                if dv <= 0.4 or PK.dmgNow(PK.vTarget, PK.vHb) >= (UI.pkMinDmg:get() or 40) then
+                    PK.exposedAt = now
+                    pcall(aa.unchoke)
+                end
+            end
+            local hurt = (PK.hp0 - hum.Health) >= (UI.pkAbortHp:get() or 30)
+            local timeout = (now - PK.t0) > PK.tmax
+            local shotDone = (PK.shot or PK.hit) and UI.pkReturn:get()
+            local held = PK.exposedAt and (now - PK.exposedAt) > 0.35
+            if hurt or timeout or shotDone or held then PK.toBack(now) end
         end
     end
-end
 
-function PK.onHit()
-    PK.shot = false
-end
-
-function PK.reset(full)
-    PK.active = false
-    PK.phase = "scan"
-    PK.vHome, PK.vGoal = nil, nil
+    if PK.phase == "back" then
+        local h = PK.vHome
+        if h and PK.flat(root, h) > 0.5 and (now - PK.backAt) < 2.5 then
+            PK.go(hum, root, h)
+        else
+            PK.finish(hum)
+        end
+    end
 end
 
 function PK.draw()
@@ -2570,26 +2609,11 @@ function PK.draw()
         if PK.label then PK.label.Visible = false end
         return
     end
-    
-    local now = clock()
-    local floorY = PK.floorY or (home.Y - 2.5)
-    local homeFloor = Vector3.new(home.X, floorY, home.Z)
     local yellow = Color3.fromRGB(255, 220, 60)
-    local scanR = UI.pkDist:get() or 10
+    local floorPos = home + PK.floorOff
 
-    if now - (PK.nameT or 0) > 0.25 then
-        PK.nameT = now
-        local okT, tg = pcall(rage.get_target)
-        local who = (okT and type(tg) == "table" and tg.player) or PK.vTarget
-        PK.aimEnt, PK.vName = who, nil
-        if who then
-            local okN, nm = pcall(entity.get_player_name, who)
-            if okN and type(nm) == "string" and nm ~= "" then PK.vName = nm end
-        end
-    end
-    
-    pcall(render3d.ring, homeFloor, scanR, 0.08, yellow, 0.05, true)
-    pcall(render3d.ring, homeFloor, 1.6, 0.08, yellow, 0.1, true)
+    pcall(render3d.ring, floorPos, UI.pkDist:get() or 10, 0.08, yellow, 0.05, true)
+    pcall(render3d.ring, floorPos, 1.6, 0.08, yellow, 0.1, true)
 
     if not PK.label then
         local t = Drawing.new("Text")
@@ -2597,55 +2621,73 @@ function PK.draw()
         t.Color = color(255, 220, 60)
         PK.label = t
     end
-    
-    local okW, sx, sy, on = pcall(render.world_to_screen, homeFloor + Vector3.new(1.8, 0, 0))
+    local state = PK.active and (PK.phase == "back" and "BACK" or "OUT") or (PK.scan and "SCAN" or "IDLE")
+    local txt = "AI PEEK [" .. state .. "]"
+    if PK.active then
+        if PK.vName then txt = txt .. " - " .. PK.vName end
+        txt = txt .. string.format(" %.0f%s", PK.vDmg, PK.vLethal and " KILL" or "")
+    end
+    local okW, sx, sy, on = pcall(render.world_to_screen, floorPos + Vector3.new(1.8, 0, 0))
     if okW and on then
         PK.label.Position = vector(sx, sy - 7)
-        local state = PK.active and (PK.phase == "back" and "BACK" or "OUT") or "SCAN"
-        PK.label.Text = string.format("AI PEEK [%s]%s", state, PK.vName and (" - " .. PK.vName) or "")
+        PK.label.Text = txt
         PK.label.Visible = true
     else
         PK.label.Visible = false
     end
 
-    if PK.active and PK.vGoal then
-        local goal = PK.vGoal
-        local col = PK.vStrong and Color3.fromRGB(0, 255, 100) or Color3.fromRGB(255, 90, 90)
-        local h = 5.0 
-        local base = Vector3.new(goal.X, floorY, goal.Z)
-        local center = base + Vector3.new(0, h / 2, 0)
-        local cf = CFrame.new(center)
-        
-        local aim = nil
-        if PK.aimEnt then
-            local okA, hp = pcall(entity.get_player_hitbox_position, PK.aimEnt, "head")
-            if okA and typeof(hp) == "Vector3" then aim = hp end
+    local goal = PK.vGoal
+    if not goal then return end
+    local who = PK.vTarget
+    if not PK.alive(who) then return end
+
+    local col = PK.vStrong and Color3.fromRGB(0, 255, 100) or Color3.fromRGB(255, 90, 90)
+    local h = PK.bodyH
+    local center = goal + PK.floorOff + Vector3.new(0, h / 2, 0)
+    local cf = CFrame.new(center)
+
+    local okA, aim = pcall(entity.get_player_hitbox_position, who, PK.vHb)
+    if not okA or typeof(aim) ~= "Vector3" then aim = nil end
+    if aim then
+        local d = Vector3.new(aim.X - goal.X, 0, aim.Z - goal.Z)
+        if d.Magnitude > 0.1 then
+            local okC, c = pcall(CFrame.new, center, center + d.Unit)
+            if okC and c then cf = c end
         end
+    end
+    local size = Vector3.new(2.2, h, 2.2)
+    pcall(render3d.wire_box, cf, size, col, 0.0, true)
+    pcall(render3d.box, cf, size, col, 0.92, true)
+    pcall(render3d.ring, goal + PK.floorOff, 1.1, 0.08, col, 0.1, true)
 
-        if aim then
-            local d = Vector3.new(aim.X - goal.X, 0, aim.Z - goal.Z)
-            if d.Magnitude > 0.1 then
-                local okC, c = pcall(CFrame.new, center, center + d.Unit)
-                if okC and c then cf = c end
+    -- линия: от ГЛАЗ квадрата к хитбоксу цели; стена обрывает её, если там не прострел
+    if aim then
+        local now = clock()
+        if now - PK.lineT > 0.1 then
+            PK.lineT = now
+            local eye = goal + PK.eyeOff
+            local ln = { a = eye, b = aim, kind = "clear" }
+            local okT, fr, _, hit = pcall(trace.line, eye, aim)
+            if okT and type(fr) == "number" and fr < 0.99 then
+                if PK.vStrong then
+                    ln.kind = "wall"                               -- простреливается: рисуем целиком
+                else
+                    ln.kind = "blocked"
+                    if typeof(hit) == "Vector3" then ln.b = hit end -- до стены
+                end
             end
+            PK.line = ln
         end
-
-        local size = Vector3.new(2.2, h, 2.2)
-        pcall(render3d.wire_box, cf, size, col, 0.0, true)
-        pcall(render3d.box, cf, size, col, 0.92, true)
-        pcall(render3d.ring, base, 1.1, 0.08, col, 0.1, true)
-
-        if aim then
-            local predAim = aim
-            local okV, vel = pcall(entity.get_player_velocity, PK.aimEnt)
-            if okV and typeof(vel) == "Vector3" then
-                predAim = aim + vel * 0.5
-            end
-            local boxHead = base + Vector3.new(0, h, 0)
-            pcall(render3d.line, boxHead, predAim, col, 2, 0.0, true)
+        local ln = PK.line
+        if ln then
+            local c = (ln.kind == "clear") and Color3.fromRGB(0, 255, 100)
+                or (ln.kind == "wall") and Color3.fromRGB(255, 170, 0)
+                or Color3.fromRGB(255, 60, 60)
+            pcall(render3d.line, ln.a, ln.b, c, 2, 0.0, true)
         end
     end
 end
+
 -- ============================================================
 -- MAIN TICK
 -- ============================================================
@@ -2696,11 +2738,11 @@ events.on_tick(function()
     -- resolver and combat hooks
     tick_resolver(now, t, targetProbe)
 
-    if not isSlow() or (rs_tick_num % 4 == 0) then
-        updateNoSpread(t, now, targetProbe)
-    end
-    if not isSlow() or (rs_tick_num % 4 == 0) then
-        if not PK.active then updateAutoStop(t) end
+    if PK.active then
+        pcall(rage.override_enabled, true)
+    else
+        if not isSlow() or (rs_tick_num % 4 == 0) then updateNoSpread(t, now, targetProbe) end
+        if not isSlow() or (rs_tick_num % 4 == 0) then updateAutoStop(t) end
     end
 
     -- manual AA
@@ -2719,8 +2761,10 @@ events.on_tick(function()
     if rs_tick_num % 3 == 0 then updateMotion(now) end
     local side = updateAASideEnhanced(now, manualMode)
     local okPk, ePk = pcall(PK.tick, now)
-    if not okPk then print("[PEEK] tick error: " .. tostring(ePk)) end
-    if not okPk then print("[PEEK] tick error: " .. tostring(ePk)) end
+    if not okPk and now - (PK.errT or 0) > 3 then
+        PK.errT = now
+        print("[PEEK] tick error: " .. tostring(ePk))
+    end
     -- AA logic
     tick_aa(now, side, manualMode)
 
@@ -2939,6 +2983,7 @@ client.set_event_callback("round_start", function()
     RES = {}; lastPrioritySig = ""
     pcall(plist.reset_all)
     aaClearCache()
+    PK.reset()
     for k in pairs(rs) do
         rs[k].applied = false
         rs[k].own = false
