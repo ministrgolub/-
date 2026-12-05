@@ -1,0 +1,3044 @@
+-- =============================================================
+-- 🧡ConeLove🧡.lua v28.6 | OMEGA (Register Limit Fix)
+-- Architecture: split big tick into multiple functions
+-- =============================================================
+local abs, sin, cos, floor, sqrt = math.abs, math.sin, math.cos, math.floor, math.sqrt
+local clock = os.clock
+local function clamp(n, min, max)
+    n = tonumber(n)
+    if n == nil then return min end
+    return math.max(min, math.min(max, n))
+end
+local function wrap180(d)
+    d = tonumber(d) or 0
+    local w = d % 360
+    if w > 180 then w = w - 360 end
+    return w
+end
+local rs_tick_num = 0
+local UI = {} -- all menu handles live here (keeps main chunk under the local-variable limit)
+
+local AI = {
+    far = 450, rc = {}, dbg = 0,
+    wc = {}, wf = { 1, 0, 0, 0, 0, 0 }, F = { 0, 0, 0, 0, 0, 0 },
+    lr = 0.30, lrP = 2.5, l2 = 0.0005, n = 0, saveAt = 0, dirty = false,
+    key = "penablox.custom.ai.v1",
+    st = { Stand = 1, Run = 2, Duck = 3, Jumping = 4 },
+}
+local SAVED = [==[]==]
+if SAVED ~= "" then
+    local ok, raw = pcall(json.parse, SAVED)
+    if ok and type(raw) == "table" then
+        AI.wc = raw.wc or AI.wc
+        AI.wf = raw.wf or AI.wf
+        AI.n = tonumber(raw.n) or 0
+        print("[AI] веса из кода, n=" .. AI.n)
+    else
+        print("[AI] не удалось прочитать SAVED")
+    end
+end
+print("[v28.6] script start")
+
+-- ============================================================
+-- PERF / LOAD GUARD
+-- ============================================================
+local perf = {
+    tickStart = 0, tickDur = 0,
+    slowLevel = 0, slowUntil = 0,
+    loadTick = 0,
+}
+local LOAD_GRACE_TICKS   = 10
+local LOAD_RAMP_TICKS    = 60
+local SLOW_FRAME_THRESH  = 0.010
+local VSLOW_FRAME_THRESH = 0.024
+
+local function isWarmup() return perf.loadTick < LOAD_GRACE_TICKS end
+local function isRampUp() return perf.loadTick < LOAD_RAMP_TICKS end
+local function isSlow()   return perf.slowLevel >= 1 and clock() < perf.slowUntil end
+local function isVSlow()  return perf.slowLevel >= 2 and clock() < perf.slowUntil end
+
+local function markTickStart() perf.tickStart = clock() end
+local function markTickEnd()
+    local dur = clock() - perf.tickStart
+    perf.tickDur = dur
+    if dur >= VSLOW_FRAME_THRESH then
+        perf.slowLevel = 2; perf.slowUntil = clock() + 3
+    elseif dur >= SLOW_FRAME_THRESH then
+        perf.slowLevel = math.max(perf.slowLevel, 1); perf.slowUntil = clock() + 2
+    elseif perf.slowLevel > 0 and clock() >= perf.slowUntil then
+        perf.slowLevel = 0
+    end
+end
+
+-- ============================================================
+-- BACKTRACK SETTINGS
+-- ============================================================
+local btCfg = {
+    enabled = true,
+    windowMs = 200,
+    pingComp = true,
+    maxRecords = 24,
+}
+
+-- ============================================================
+-- AA CALL CACHE
+-- ============================================================
+local aaCache = {}
+local aaCacheTick = {}
+local AA_HEARTBEAT = 32
+
+local function aaSig(key, ...)
+    local parts = { key, tostring(select("#", ...)) }
+    local n = select("#", ...)
+    for i = 1, n do parts[#parts+1] = tostring((select(i, ...))) end
+    return table.concat(parts, "|")
+end
+local function aaCall(key, fn, ...)
+    local sig = aaSig(key, ...)
+    local tick = rs_tick_num or 0
+    local lastTick = aaCacheTick[key] or -9999
+    if aaCache[key] == sig and (tick - lastTick) < AA_HEARTBEAT then return end
+    local ok = pcall(fn, ...)
+    if ok then
+        aaCache[key] = sig
+        aaCacheTick[key] = tick
+    else
+        aaCache[key] = nil
+        aaCacheTick[key] = nil
+    end
+end
+local function aaClearCache()
+    for k in pairs(aaCache) do aaCache[k] = nil end
+    for k in pairs(aaCacheTick) do aaCacheTick[k] = nil end
+end
+
+-- ============================================================
+-- HITCHANCE / NEAREST / FREESTANDING CACHES
+-- ============================================================
+local hcCache = {}
+local function getHitchanceCached(player, hitbox)
+    hitbox = hitbox or "head"
+    if not player then return 100 end
+    local key = tostring(player) .. ":" .. hitbox
+    local c = hcCache[key]
+    local now = clock()
+    if c and (now - c.t) < 0.15 then return c.val end
+    local ok, val = pcall(rage.get_hitchance, player, hitbox)
+    if ok and type(val) == "number" then
+        hcCache[key] = { t = now, val = val }
+        return val
+    end
+    return 100
+end
+
+local nearestCache = { t = 0, pos = nil }
+local NEAREST_TTL = 0.1
+
+local freestandCache = { t = 0, side = 1 }
+local FREESTAND_TTL = 0.05
+
+-- ============================================================
+-- PERSISTENT MEMORY
+-- ============================================================
+local MEM_PREFIX = "penablox.custom.mem."
+local MEM_MAX = 200
+local mem = { stamp = 0, users = {} }
+local memDirty, memNextSave = false, 0
+local memLoaded = false
+local localUserId = nil
+
+local function memKeyNow()
+    if localUserId then return MEM_PREFIX .. tostring(localUserId) end
+    local ok, lp = pcall(entity.get_local_player)
+    if ok and lp then
+        local oki, id = pcall(function() return lp.UserId end)
+        if oki and type(id) == "number" and id > 0 then
+            localUserId = id
+            return MEM_PREFIX .. tostring(id)
+        end
+    end
+    return MEM_PREFIX .. "unknown"
+end
+
+local function memLoad()
+    if memLoaded then return true end
+    if type(database) ~= "table" or type(database.read) ~= "function" then return false end
+    local key = memKeyNow()
+    if key == MEM_PREFIX .. "unknown" then return false end
+    local ok, raw = pcall(database.read, key)
+    if not ok then print("[mem] ошибка чтения: " .. tostring(raw)); return false end
+    if type(raw) == "table" and type(raw.users) == "table" then
+        local count = 0
+        for name, u in pairs(raw.users) do
+            if type(name) == "string" and type(u) == "table" and type(u.ctx) == "table" and count < MEM_MAX then
+                local clean = { stamp = tonumber(u.stamp) or 0, ctx = {} }
+                for cname, rec in pairs(u.ctx) do
+                    if type(cname) == "string" and type(rec) == "table" and tonumber(rec.o) then
+                        clean.ctx[cname] = { o = tonumber(rec.o), p = tonumber(rec.p), n = math.max(1, tonumber(rec.n) or 1) }
+                    end
+                end
+                mem.users[name] = clean
+                mem.stamp = math.max(mem.stamp, clean.stamp)
+                count = count + 1
+            end
+        end
+    end
+    memLoaded = true
+    return true
+end
+
+local function memSave(force)
+    if not memLoaded or not memDirty then return end
+    local t = clock()
+    if not force and t < memNextSave then return end
+    memNextSave = t + 30
+    if type(database) ~= "table" or type(database.write) ~= "function" then return end
+    local ok, err = pcall(database.write, memKeyNow(), { stamp = mem.stamp, users = mem.users })
+    if not ok then print("[mem] ошибка записи: " .. tostring(err)); return end
+    if type(database.flush) == "function" then pcall(database.flush) end
+    memDirty = false
+end
+
+local function memGet(key, cname)
+    local u = key and mem.users[key]
+    return u and u.ctx[cname] or nil
+end
+
+local function memPut(key, cname, offset, pitch)
+    if not key or not cname or not tonumber(offset) then return end
+    local u = mem.users[key]
+    if not u then
+        local count, oldestKey, oldestStamp = 0, nil, math.huge
+        for k, v in pairs(mem.users) do
+            count = count + 1
+            if v.stamp < oldestStamp then oldestKey, oldestStamp = k, v.stamp end
+        end
+        if count >= MEM_MAX and oldestKey then mem.users[oldestKey] = nil end
+        u = { stamp = 0, ctx = {} }; mem.users[key] = u
+    end
+    mem.stamp = mem.stamp + 1; u.stamp = mem.stamp
+    local prev = u.ctx[cname]
+    local n = (prev and abs(wrap180(prev.o - offset)) < 14) and math.min(9, prev.n + 1) or 1
+    u.ctx[cname] = { o = offset, p = tonumber(pitch), n = n }
+    memDirty = true
+end
+
+local function memForget(key, cname, offset)
+    local u = key and mem.users[key]; if not u then return end
+    local rec = u.ctx[cname]
+    if rec and (offset == nil or abs(wrap180(rec.o - offset)) < 14) then
+        rec.n = rec.n - 1
+        if rec.n <= 0 then u.ctx[cname] = nil end
+        memDirty = true
+    end
+end
+
+-- ============================================================
+-- DAMAGE LEARNING
+-- ============================================================
+local dmgStats = {}
+local function weaponKeyNow()
+    if type(weapon) == "table" and type(weapon.get_active) == "function" then
+        local ok, w = pcall(weapon.get_active)
+        if ok and type(w) == "table" then return tostring(w.name or w.id or "?") end
+    end
+    return "?"
+end
+local function learnDamage(hitbox, dmg, hpLeft)
+    if type(dmg) ~= "number" or dmg <= 0 or dmg > 150 then return end
+    if type(hpLeft) == "number" and hpLeft <= 0 then return end
+    local hb = string.lower(tostring(hitbox or ""))
+    local part = (hb == "head") and "head" or "body"
+    local wk = weaponKeyNow()
+    local rec = dmgStats[wk]; if not rec then rec = {}; dmgStats[wk] = rec end
+    rec[part] = rec[part] and (rec[part] * 0.7 + dmg * 0.3) or dmg
+end
+local function damageInfo()
+    local rec = dmgStats[weaponKeyNow()]; return rec and rec.body, rec and rec.head
+end
+
+-- ============================================================
+-- ORIGINAL HELPERS
+-- ============================================================
+local rsCfg = {
+    ai = true,
+    engine = "Adaptive", mode = "Active",
+    lead = -1, takeover = 1, maxOffset = 58,
+    candidates = true, fixPitch = true, safeFd = true,
+    rollMode = "Off", leanThr = 12,
+    pBrute = false, pMisses = 2,
+    stockHybrid = true, persistMemory = true,
+    backtrack = true,
+}
+local rs = {}
+local rs_shots = {}
+local rs_was_active = false
+
+local RES = {}
+local HM_ACTIVE, HM_POOL = {}, {}
+local lastPrioritySig = ""
+local fakeBodyApplied, chamsApplied = false, false
+local debugState = { active = false, text = "" }
+local ALL_HITBOXES = {"head", "chest", "pelvis", "arms", "legs"}
+local VIS_PRIORITY = {"head", "chest", "pelvis", "arms", "legs"}
+local aaState = {
+    flipSide = 1, follow = 0, tp = false,
+    desyncSide = 1, freeSide = "AUTO",
+    lastFlipTime = 0, bruteBoostUntil = 0,
+    lastYawFlipTime = 0,
+}
+function aaState.typing()
+    local ok, tb = pcall(function() return game:GetService("UserInputService"):GetFocusedTextBox() end)
+    return ok and tb ~= nil
+end
+
+-- ============================================================
+-- BACKTRACK BUFFER
+-- ============================================================
+local btHistory = {}
+local btLastClean = 0
+
+local function btPush(key, now, yaw, lby, pitch, desync)
+    local h = btHistory[key]
+    if not h then h = {}; btHistory[key] = h end
+    h[#h+1] = { t = now, yaw = yaw, lby = lby, pitch = pitch, desync = desync }
+    if #h > btCfg.maxRecords then table.remove(h, 1) end
+end
+
+local function btFindBest(key, targetTime, currentYaw)
+    local h = btHistory[key]
+    if not h or #h < 2 then return nil end
+    local best, bestDelta, bestScore = nil, math.huge, 0
+    for i = #h, 1, -1 do
+        local rec = h[i]
+        local dtime = abs(rec.t - targetTime)
+        if dtime <= (btCfg.windowMs / 1000) then
+            local delta = abs(wrap180(rec.yaw - rec.lby))
+            local score = delta - dtime * 60
+            if score > bestScore and dtime < bestDelta + 0.04 then
+                best, bestDelta, bestScore = rec, dtime, score
+            end
+        end
+    end
+    return best
+end
+
+local function btCleanup(now)
+    if now - btLastClean < 2.0 then return end
+    btLastClean = now
+    local expiry = (btCfg.windowMs / 1000) * 2
+    for key, h in pairs(btHistory) do
+        while h[1] and (now - h[1].t) > expiry do table.remove(h, 1) end
+        if #h == 0 then btHistory[key] = nil end
+    end
+end
+
+-- ============================================================
+-- MANUAL AA STATE
+-- ============================================================
+-- (cmbManual* moved into UI table)
+local manualToggle = { left = false, right = false, back = false }
+local prevKeyState = { X = false, C = false, Z = false }
+
+local function pollToggle(key, field, mode)
+    local down = input.is_key_down(key) and not aaState.tp
+    if mode == "Toggle" then
+        if down and not prevKeyState[key] then
+            manualToggle[field] = not manualToggle[field]
+            if manualToggle[field] then
+                for f in pairs(manualToggle) do
+                    if f ~= field then manualToggle[f] = false end
+                end
+            end
+        end
+    else
+        manualToggle[field] = false
+    end
+    prevKeyState[key] = down
+end
+
+local function getManualNow()
+    local leftMode  = UI.cmbManualLeftMode  and UI.cmbManualLeftMode:get()  or "Hold"
+    local rightMode = UI.cmbManualRightMode and UI.cmbManualRightMode:get() or "Hold"
+    local backMode  = UI.cmbManualBackMode  and UI.cmbManualBackMode:get()  or "Hold"
+
+    local leftA, rightA, backA = false, false, false
+    if leftMode  == "Toggle" then leftA  = manualToggle.left
+    elseif leftMode == "Hold" then leftA = input.is_key_down("X") and not aaState.tp end
+
+    if rightMode == "Toggle" then rightA = manualToggle.right
+    elseif rightMode == "Hold" then rightA = input.is_key_down("C") and not aaState.tp end
+
+    if backMode  == "Toggle" then backA  = manualToggle.back
+    elseif backMode == "Hold" then backA = input.is_key_down("Z") and not aaState.tp end
+
+    if leftA then return "Left" end
+    if rightA then return "Right" end
+    if backA then return "Back" end
+    return nil
+end
+
+local wasExposed, peekUntil = false, 0
+local lastFlushDown, lastWbLogState = false, false
+local walkSpeedOrig, isStopping = 21, false
+local lastSeed, lastSeedT, chamsT = 0, 0, 0
+local lastClantagState = ""
+
+local aaMotion = { lastYaw = 0, lastT = 0, yawVel = 0, strafeSide = 0, strafeMag = 0 }
+
+local hbCache = setmetatable({}, { __mode = "k" })
+local hbCacheCleanAt = 0
+local rsPingCache = { t = 0, val = 1 }
+
+local function getCameraYaw()
+    local ok, _, yaw = pcall(client.get_camera_angles_deg)
+    if ok and type(yaw) == "number" then return yaw end
+    local ok2, _, yaw2 = pcall(client.get_pitch_yaw)
+    if ok2 and type(yaw2) == "number" then
+        if math.abs(yaw2) <= 6.3 then return math.deg(yaw2) end
+        return yaw2
+    end
+    return 0
+end
+
+local function updateMotion(now)
+    local ok, lp = pcall(entity.get_local_player)
+    if not ok or not lp then return end
+    local yaw = getCameraYaw()
+    if yaw == 0 then return end
+    local dt = now - aaMotion.lastT
+    if aaMotion.lastT > 0 and dt > 0.001 and dt < 0.5 then
+        aaMotion.yawVel = wrap180(yaw - aaMotion.lastYaw) / dt
+    end
+    aaMotion.lastYaw, aaMotion.lastT = yaw, now
+    local okV, vel = pcall(entity.get_player_velocity, lp)
+    if okV and typeof(vel) == "Vector3" then
+        aaMotion.strafeMag = math.sqrt(vel.X*vel.X + vel.Z*vel.Z)
+        if aaMotion.strafeMag > 3 then
+            local rad = math.rad(yaw)
+            local rightX, rightZ = math.cos(rad), -math.sin(rad)
+            local dot = vel.X * rightX + vel.Z * rightZ
+            if dot > 5 then aaMotion.strafeSide = 1
+            elseif dot < -5 then aaMotion.strafeSide = -1
+            else aaMotion.strafeSide = 0 end
+        else
+            aaMotion.strafeSide = 0
+        end
+    end
+end
+
+-- ============================================================
+-- PRESETS
+-- ============================================================
+local function makeBasePreset()
+    return {
+        rEnabled = true, rStartAggr = true, rAggression = 75,
+        rPredict = true, rAnimDesync = true, rTwist = true, rIgnoreSpr = true,
+        rWallbangDmg = 10, rMissDecay = 3, rBaimHp = 30,
+        rPitchMode = "Off", rPitchAfter = 3, rBaimAfter = 2,
+        rWallbang = true, rPreferVis = true, rHitboxPri = "Wallbang (Pelvis)",
+        rHitchance = 60, rDebug = true,
+        aaEnabled = true, aaPitch = "Free", aaMod = "Follow", aaDesync = 86,
+        aaInv = false, aaFakeLag = 14, aaLagVar = 50,
+        aaFreestand = true, aaAutoFlip = true, aaAutoFlipMs = 180,
+        aaAntiBrute = true, aaBruteKick = 15,
+        aaRandomPitch = false, aaDualLag = false, aaFakePitch = false,
+        aaMoveAdaptive = true, aaYawFlip = true, aaYawFlipThresh = 180,
+        aaYawFollow = true, aaYawFollowGain = 20,
+        nsEnabled = true, nsWaitSeed = true, nsThreshold = 85, nsTimeout = 800,
+        nsAirEnabled = true, nsAirHc = 40,
+        ffEnabled = false, ffMethod = "Yaw Offset", ffSpeed = 6, ffTicks = 2, ffAngle = 120,
+        ffVelCheck = true, ffMaxVel = 90, ffUnchoke = true,
+        lbyEnabled = false, lbTol = 9,
+        asEnabled = true, asHc = 55,
+        exChams = true, exPriority = true, exMaxDesync = false,
+        exLagPeek = true, exLagTicks = 14, exAutoFlush = true,
+        exWbScan = false, exWbDmg = 20, exWbMaxWalls = 3, exWbRender = true, exWbBaim = true,
+        hmEnabled = true, aaShowFake = true, seedHud = true,
+        ctEnabled = false, ctText = "🧡ConeLove🧡.lua", ctAnim = "Marquee", ctSpeed = 300,
+        talkEnabled = false,
+        rsEngine = "Adaptive", rsMode = "Active", rsTakeover = 1, rsLead = -1,
+        rsMaxOff = 58, rsCands = true, rsFixPitch = true, rsSafeFd = true,
+        rsRollMode = "Off", rsLeanThr = 12, rsPBrute = false, rsPMisses = 2,
+        btEnabled = true, btWindow = 200,
+        cmbManualLeftMode = "Hold", cmbManualRightMode = "Hold", cmbManualBackMode = "Hold",
+    }
+end
+
+local PRESETS = {}
+PRESETS["Default"] = makeBasePreset()
+PRESETS["Aggressive"] = (function()
+    local p = makeBasePreset()
+    p.rAggression = 95; p.rHitboxPri = "Limbs First (Arms/Legs)"
+    p.rHitchance = 40; p.rBaimAfter = 1; p.rMissDecay = 5; p.rWallbangDmg = 15
+    p.aaPitch = "Zero"; p.aaMod = "Fast Jitter"; p.aaInv = true; p.aaAutoFlipMs = 120; p.aaBruteKick = 20
+    p.nsThreshold = 70; p.nsTimeout = 500
+    p.ffEnabled = true; p.ffMethod = "Fake Desync"; p.ffSpeed = 5; p.ffAngle = 180; p.ffMaxVel = 200
+    p.lbyEnabled = true; p.asHc = 40; p.exMaxDesync = true
+    p.exWbScan = true; p.exWbDmg = 30; p.exWbMaxWalls = 5
+    p.ctText = "🧡ConeLove🧡.lua"; p.ctAnim = "Typewriter"; p.ctSpeed = 250
+    p.rsTakeover = 1; p.rsMaxOff = 70
+    return p
+end)()
+PRESETS["Rage God"] = (function()
+    local p = makeBasePreset()
+    p.rStartAggr = true; p.rAggression = 100; p.rHitchance = 30
+    p.rBaimAfter = 2; p.rHitboxPri = "Limbs First (Arms/Legs)"
+    p.rWallbangDmg = 8; p.rMissDecay = 2; p.rPitchMode = "Auto"; p.rPitchAfter = 2
+    p.aaPitch = "Free"; p.aaMod = "Fast Jitter"; p.aaDesync = 86; p.aaInv = true
+    p.aaFakeLag = 14; p.aaLagVar = 20; p.aaAutoFlipMs = 80; p.aaBruteKick = 20
+    p.aaRandomPitch = true; p.aaFakePitch = true
+    p.nsThreshold = 60; p.nsTimeout = 400
+    p.ffEnabled = true; p.ffMethod = "Fake Desync"; p.ffSpeed = 5; p.ffAngle = 180
+    p.asHc = 30; p.exMaxDesync = true; p.exLagPeek = true
+    p.exWbScan = true; p.exWbDmg = 15; p.exWbMaxWalls = 5
+    p.ctText = "🧡ConeLove🧡.lua"; p.ctAnim = "Marquee"; p.ctSpeed = 150
+    p.rsTakeover = 0; p.rsRollMode = "Both"; p.rsPBrute = true; p.rsMaxOff = 84
+    return p
+end)()
+
+-- UPDATED OMEGA (Aggressive + Backtrack + All exploits)
+PRESETS["OMEGA"] = (function()
+    local p = makeBasePreset()
+    p.rEnabled = true; p.rStartAggr = true; p.rAggression = 100
+    p.rHitchance = 5; p.rHitboxPri = "Wallbang (Pelvis)"
+    p.rBaimAfter = 1; p.rBaimHp = 85
+    p.rPitchMode = "Auto"; p.rPitchAfter = 1
+    p.rMissDecay = 1; p.rWallbangDmg = 2
+    p.rPreferVis = true; p.rPredict = true
+    p.rAnimDesync = true; p.rTwist = true; p.rWallbang = true
+    
+    p.nsEnabled = false; p.nsWaitSeed = false; p.nsAirEnabled = false
+    p.asEnabled = false; p.lbyEnabled = false
+    
+    p.aaEnabled = true; p.aaPitch = "Free"; p.aaMod = "Spin"
+    p.aaDesync = 86; p.aaInv = true
+    p.aaFreestand = true; p.aaAutoFlip = true; p.aaAutoFlipMs = 50
+    p.aaAntiBrute = true; p.aaBruteKick = 30
+    p.aaRandomPitch = false; p.aaFakePitch = true
+    p.aaMoveAdaptive = false; p.aaYawFlip = true; p.aaYawFlipThresh = 120
+    p.aaYawFollow = true; p.aaYawFollowGain = 35
+    p.aaFakeLag = 14; p.aaLagVar = 0
+    
+    p.ffEnabled = true; p.ffMethod = "Fake Desync"
+    p.ffSpeed = 3; p.ffTicks = 3; p.ffAngle = 180
+    p.ffVelCheck = false; p.ffMaxVel = 320; p.ffUnchoke = true
+    
+    p.exChams = true; p.exPriority = true; p.exMaxDesync = true
+    p.exLagPeek = true; p.exLagTicks = 14; p.exAutoFlush = true
+    p.exWbScan = true; p.exWbDmg = 5; p.exWbMaxWalls = 5
+    p.exWbRender = true; p.exWbBaim = true
+    
+    p.hmEnabled = true; p.seedHud = true; p.rDebug = true; p.aaShowFake = true
+    
+    p.rsEngine = "Adaptive"; p.rsMode = "Active"
+    p.rsTakeover = 0; p.rsLead = 0; p.rsMaxOff = 84
+    p.rsCands = true; p.rsFixPitch = true; p.rsSafeFd = true
+    p.rsRollMode = "Both"; p.rsLeanThr = 6
+    p.rsPBrute = true; p.rsPMisses = 1
+    
+    p.btEnabled = true; p.btWindow = 320
+    
+    p.cmbManualLeftMode = "Toggle"
+    p.cmbManualRightMode = "Toggle"
+    p.cmbManualBackMode = "Toggle"
+    
+    p.ctEnabled = true; p.ctText = "🧡ConeLove🧡.lua"; p.ctAnim = "Marquee"; p.ctSpeed = 80
+    return p
+end)()
+
+local PRESET_ORDER = {"Default", "Aggressive", "Rage God", "OMEGA"}
+
+-- ============================================================
+-- MENU
+-- ============================================================
+local tab = nil
+do
+    local t0 = clock()
+    for attempt = 1, 10 do
+        local ok, res = pcall(menu.new_tab, "🧡ConeLove🧡.lua v28.6", "rbxassetid://10734975692")
+        if ok and res then tab = res; break end
+        task.wait(0.5)
+        if (clock() - t0) > 5.0 then break end
+    end
+end
+if not tab then
+    print("[v28.6] FATAL: menu.new_tab failed after 5s")
+    if client.error then client.error("[v28.6] menu.new_tab timeout") else print("[v28.6] menu.new_tab timeout") end
+    return
+end
+print("[v28.6] tab created")
+
+local secRage = tab:new_section("⚔ Rage / Combat", "Left")
+local secAA   = tab:new_section("🥷 Anti-Aim", "Left")
+local secExp  = tab:new_section("⚡ Exploits", "Left")
+local secCfg  = tab:new_section("⚙ Configs", "Right")
+local secVis  = tab:new_section("🎯 Visuals", "Right")
+local secMisc = tab:new_section("🎨 Misc", "Right")
+print("[v28.6] sections created")
+
+-- RAGE
+secRage:new_label("───────── RESOLVER ─────────")
+UI.rEnabled      = secRage:new_toggle("Enable Resolver", true)
+UI.rStartAggr    = secRage:new_toggle("Aggressive First Shot", true)
+UI.rAggression   = secRage:new_slider("Aggression", 0, 100, 75, 0, "%")
+UI.rHitchance    = secRage:new_slider("Base Hitchance", 0, 100, 60, 0, "%")
+UI.rHitboxPri    = secRage:new_combobox("Hitbox Priority", {"Default (Head/Chest)", "Wallbang (Pelvis)", "Limbs First (Arms/Legs)"}, "Wallbang (Pelvis)")
+UI.rBaimAfter    = secRage:new_slider("BAim After", 0, 5, 2, 0, " miss")
+UI.rBaimHp       = secRage:new_slider("Baim below HP", 0, 100, 30, 0, " HP")
+UI.rPitchMode    = secRage:new_combobox("Force Pitch", {"Off", "Auto", "Down", "Zero", "Up"}, "Off")
+UI.rPitchAfter   = secRage:new_slider("Pitch After", 1, 8, 3, 0, " miss")
+UI.rMissDecay    = secRage:new_slider("Miss Decay (sec)", 1, 10, 3, 0, "s")
+UI.rPreferVis    = secRage:new_toggle("Prefer Visible Hitbox", true)
+UI.rPredict      = secRage:new_toggle("Yaw Prediction", true)
+UI.rAnimDesync   = secRage:new_toggle("Use Animstate Desync", true)
+UI.rTwist        = secRage:new_toggle("Use Twist Detection", true)
+UI.rWallbang     = secRage:new_toggle("Aggressive Wallbang", true)
+UI.rWallbangDmg  = secRage:new_slider("Min Wallbang Damage", 0, 100, 10, 0, " HP")
+
+secRage:new_label("───────── BACKTRACK ─────────")
+UI.btEnabled = secRage:new_toggle("Enable Backtrack", true)
+UI.btWindow  = secRage:new_slider("Backtrack Window (ms)", 100, 350, 200, 0, "ms")
+
+secRage:new_label("───────── NOSPREAD ─────────")
+UI.nsEnabled    = secRage:new_toggle("Enable NoSpread", true)
+UI.nsWaitSeed   = secRage:new_toggle("Wait for Lucky Seed", true)
+UI.nsThreshold  = secRage:new_slider("Min Hitchance to Fire", 1, 100, 85, 0, "%")
+UI.nsTimeout    = secRage:new_slider("Max Wait Time", 100, 2000, 800, 0, "ms")
+UI.nsAirEnabled = secRage:new_toggle("Air NoSpread Boost", true)
+UI.nsAirHc      = secRage:new_slider("Air Hitchance Boost", 0, 100, 40, 0, "%")
+
+secRage:new_label("───────── AUTO-STOP & LBY ─────────")
+UI.asEnabled    = secRage:new_toggle("Enable Auto-Stop", true)
+UI.asHc         = secRage:new_slider("Stop below Hitchance", 0, 100, 55, 0, "%")
+UI.lbyEnabled   = secRage:new_toggle("Enable LBY Mode", false)
+UI.lbTol        = secRage:new_slider("Repeat Tolerance", 3, 20, 9, 0, "°")
+
+-- ANTI-AIM
+secAA:new_label("───────── BASE AA ─────────")
+UI.aaEnabled     = secAA:new_toggle("Enable AA", true)
+UI.aaPitch       = secAA:new_combobox("Pitch", {"Free","Down","Up","Zero"}, "Free")
+UI.aaMod         = secAA:new_combobox("Modifier", {"None","Jitter","Fast Jitter","Spin","Follow"}, "Follow")
+UI.aaDesync      = secAA:new_slider("Desync Limit", 0, 86, 86, 0, "°")
+UI.aaInv         = secAA:new_toggle("Inverter", false)
+UI.exMaxDesync   = secAA:new_toggle("Desync Override (86°)", false)
+
+secAA:new_label("───────── MANUAL AA ─────────")
+UI.cmbManualLeftMode  = secAA:new_combobox("Left (X) Mode",  {"Hold", "Toggle", "Off"}, "Hold")
+UI.cmbManualRightMode = secAA:new_combobox("Right (C) Mode", {"Hold", "Toggle", "Off"}, "Hold")
+UI.cmbManualBackMode  = secAA:new_combobox("Back (Z) Mode",  {"Hold", "Toggle", "Off"}, "Hold")
+
+secAA:new_label("───────── AA DEBUG ─────────")
+
+secAA:new_label("───────── RESOLVER ENGINE ─────────")
+UI.rsEngine      = secAA:new_combobox("Engine", {"Classic", "Adaptive"}, "Adaptive")
+UI.rsMode        = secAA:new_combobox("Adaptive Mode", {"Shadow", "Active"}, "Active")
+UI.rsTakeover    = secAA:new_slider("Take Over After Misses", 0, 5, 1, 0, "")
+UI.rsLead        = secAA:new_slider("Prediction Lead (-1 Auto)", -1, 12, -1, 0, "t")
+UI.rsMaxOff      = secAA:new_slider("Max Desync Offset", 20, 84, 58, 0, "°")
+UI.rsCands       = secAA:new_toggle("Multi-Candidate Scorer", true)
+UI.rsFixPitch    = secAA:new_toggle("Fix Pitch Flicks", true)
+UI.rsSafeFd      = secAA:new_toggle("Safe Point on Fake Duck", true)
+UI.rsRollMode    = secAA:new_combobox("Roll Counter", {"Off", "Safe point", "Body aim", "Both"}, "Off")
+UI.rsLeanThr     = secAA:new_slider("Roll Lean Threshold", 4, 40, 12, 0, "°")
+UI.rsPBrute      = secAA:new_toggle("Pitch Brute-Force", false)
+UI.rsPMisses     = secAA:new_slider("Pitch Brute After Misses", 1, 4, 2, 0, "")
+AI.ui = secAA:new_toggle("AI Resolver (online learning)", true)
+secAA:new_button("🧠 Reset AI weights", function()
+    AI.wc = {}; AI.wf = { 1, 0, 0, 0, 0, 0 }; AI.n = 0; AI.dirty = true; AI.rc = {}
+    mem.users = {}; memDirty = true
+    for _, r in pairs(rs) do r.aib, r.ain, r.ainz = nil, nil, nil end
+end)
+secAA:new_button("📤 Export AI", function()
+    print("AIDATA " .. json.stringify({ wc = AI.wc, wf = AI.wf, n = AI.n }))
+end)
+
+secAA:new_label("───────── FREESTANDING ─────────")
+UI.aaFreestand   = secAA:new_toggle("Geometry Freestanding", true)
+UI.aaAutoFlip    = secAA:new_toggle("Auto-Flip (side swap)", true)
+UI.aaAutoFlipMs  = secAA:new_slider("Flip Interval", 60, 400, 180, 0, "ms")
+UI.aaAntiBrute   = secAA:new_toggle("Anti-Bruteforce on Miss", true)
+UI.aaBruteKick   = secAA:new_slider("Brute Kick Angle", 0, 30, 15, 0, "°")
+
+secAA:new_label("───────── ADVANCED DEFENSE ─────────")
+UI.aaRandomPitch = secAA:new_toggle("Random Pitch Flick", false)
+UI.aaDualLag     = secAA:new_toggle("Dual Fake Lag", false)
+UI.aaFakePitch   = secAA:new_toggle("Fake Pitch Override", false)
+
+secAA:new_label("───────── MOTION ADAPTIVE ─────────")
+UI.aaMoveAdaptive  = secAA:new_toggle("Movement-Adaptive Side", true)
+UI.aaYawFlip       = secAA:new_toggle("Yaw-Flip on Turn", true)
+UI.aaYawFlipThresh = secAA:new_slider("Yaw-Flip Threshold", 60, 600, 180, 0, "°/s")
+UI.aaYawFollow     = secAA:new_toggle("Yaw-Follow", true)
+UI.aaYawFollowGain = secAA:new_slider("Follow Gain", 0, 50, 20, 0, "%")
+
+secAA:new_label("───────── FAKE LAG ─────────")
+UI.aaFakeLag     = secAA:new_slider("Fake Lag", 0, 14, 14, 0, "t")
+UI.aaLagVar      = secAA:new_slider("Lag Variability", 0, 100, 50, 0, "%")
+UI.aaForceApply  = secAA:new_button("⚡ Force Apply AA Now", function()
+    aaClearCache()
+    pcall(aa.override_body_yaw, true)
+    pcall(aa.override_inverter, UI.aaInv:get())
+    pcall(aa.override_desync_limits, UI.aaDesync:get(), UI.aaDesync:get())
+    pcall(aa.override_fake_lag, true)
+    pcall(aa.override_fake_lag_limit, UI.aaFakeLag and UI.aaFakeLag:get() or 14)
+    notify("AA", "Force applied (cache cleared)", 2, false)
+end)
+UI.aaResetBtn    = secAA:new_button("🔄 Reset AA + Cache", function()
+    aaClearCache()
+    pcall(aa.reset)
+    notify("AA", "State reset", 2, false)
+end)
+
+secAA:new_label("───────── FAKE FLICK ─────────")
+UI.ffEnabled    = secAA:new_toggle("Enable Fake Flick", false)
+UI.ffMethod     = secAA:new_combobox("Method", {"Yaw Offset","Fake Desync","Limits"}, "Yaw Offset")
+UI.ffSpeed      = secAA:new_slider("Cycle Speed", 2, 32, 6, 0, "t")
+UI.ffTicks      = secAA:new_slider("Flick Duration", 1, 8, 2, 0, "t")
+UI.ffAngle      = secAA:new_slider("Flick Angle", 0, 180, 120, 0, "°")
+UI.ffVelCheck   = secAA:new_toggle("Velocity Check", true)
+UI.ffMaxVel     = secAA:new_slider("Max Velocity", 0, 320, 90, 0, "")
+UI.ffUnchoke    = secAA:new_toggle("Unchoke on Flick", true)
+
+-- EXPLOITS
+secExp:new_label("───────── VISUAL HACK ─────────")
+UI.exChams      = secExp:new_toggle("Wallhack (Chams)", true)
+secExp:new_label("───────── DESYNC PEEK ─────────")
+UI.exLagPeek    = secExp:new_toggle("Desync Peek (Lag Switch)", true)
+UI.exLagTicks   = secExp:new_slider("Peek Lag Ticks", 0, 14, 14, 0, "t")
+UI.exAutoFlush  = secExp:new_toggle("Auto Flush on Shot", true)
+UI.kbFlush      = secExp:new_keybind("Force Flush (Teleport)", "Hold", "V")
+
+secExp:new_label("───────── WALLBANG SCANNER ─────────")
+UI.exWbScan     = secExp:new_toggle("Wallbang Scanner", false)
+UI.exWbDmg      = secExp:new_slider("Min Wallbang Damage (Scan)", 5, 100, 20, 0, " HP")
+UI.exWbMaxWalls = secExp:new_slider("Max Walls to Penetrate", 1, 5, 3, 0, "")
+UI.exWbRender   = secExp:new_toggle("Render Wallbang Spots", true)
+UI.exWbBaim     = secExp:new_toggle("Auto-Baim on Wallbang", true)
+UI.kbWbLog      = secExp:new_keybind("Log Wallbangs", "Toggle", "F5")
+UI.exPriority   = secExp:new_toggle("Force Target Priority", true)
+secExp:new_label("───────── AI PEEK ─────────")
+UI.pkEnabled = secExp:new_toggle("AI Peek Assist", true)
+UI.pkKey     = secExp:new_keybind("AI Peek Key", "Toggle", "Q")
+UI.pkDist    = secExp:new_slider("Peek Distance", 3, 20, 10, 0, " st")
+UI.pkMinDmg  = secExp:new_slider("Min Damage to Peek", 1, 100, 40, 0, " HP")
+UI.pkMaxMs   = secExp:new_slider("Max Peek Time", 150, 1500, 600, 0, " ms")
+UI.pkAbortHp = secExp:new_slider("Abort if Lost HP", 5, 100, 30, 0, " HP")
+UI.pkReturn  = secExp:new_toggle("Return After Shot", true)
+UI.pkBlind   = secExp:new_toggle("Peek Even If No Damage Spot", false)
+
+-- CONFIG
+secCfg:new_label("───────── PRESETS ─────────")
+UI.presetCombo = secCfg:new_combobox("Preset", PRESET_ORDER, "Default")
+secCfg:new_label("───────── USER CONFIGS ─────────")
+UI.cfgNameBox  = secCfg:new_textbox("Config Name", "my_config", "hvh_main")
+
+-- VISUALS
+secVis:new_label("───────── FEEDBACK ─────────")
+UI.hmEnabled  = secVis:new_toggle("Hitmarkers", true)
+UI.seedHud    = secVis:new_toggle("Seed HUD (Spread)", true)
+UI.rDebug     = secVis:new_toggle("Debug HUD", true)
+UI.aaShowFake = secVis:new_toggle("Show Fake Body", true)
+
+-- MISC
+secMisc:new_label("───────── CLANTAG ─────────")
+UI.ctEnabled   = secMisc:new_toggle("Enable Clantag", false)
+UI.ctText      = secMisc:new_textbox("Tag Text", "🧡ConeLove🧡.lua", "🧡ConeLove🧡.lua")
+UI.ctAnim      = secMisc:new_combobox("Animation", {"Static","Marquee","Typewriter"}, "Marquee")
+UI.ctSpeed     = secMisc:new_slider("Speed (ms)", 100, 1000, 300, 0, "ms")
+secMisc:new_label("───────── CHAT ─────────")
+UI.talkEnabled = secMisc:new_toggle("Enable Trash Talk", false)
+print("[v28.6] UI elements created")
+
+-- ============================================================
+-- UI STATE & CONFIG LOADING
+-- ============================================================
+local aaActive, aaDirty = false, true
+local ffWasEnabled = false
+local nsLastLowTime
+local updateClantag
+
+local UI_ELEMENTS = {
+    rsAI = AI.ui,
+    rEnabled = UI.rEnabled, rStartAggr = UI.rStartAggr, rAggression = UI.rAggression,
+    rPredict = UI.rPredict, rAnimDesync = UI.rAnimDesync, rTwist = UI.rTwist,
+    rWallbangDmg = UI.rWallbangDmg, rMissDecay = UI.rMissDecay, rBaimHp = UI.rBaimHp,
+    rPitchMode = UI.rPitchMode, rPitchAfter = UI.rPitchAfter, rBaimAfter = UI.rBaimAfter,
+    rWallbang = UI.rWallbang, rPreferVis = UI.rPreferVis, rHitboxPri = UI.rHitboxPri,
+    rHitchance = UI.rHitchance, rDebug = UI.rDebug,
+    aaEnabled = UI.aaEnabled, aaPitch = UI.aaPitch, aaMod = UI.aaMod, aaDesync = UI.aaDesync,
+    aaInv = UI.aaInv, aaFakeLag = UI.aaFakeLag, aaLagVar = UI.aaLagVar, aaFreestand = UI.aaFreestand,
+    aaAutoFlip = UI.aaAutoFlip, aaAutoFlipMs = UI.aaAutoFlipMs, aaAntiBrute = UI.aaAntiBrute,
+    aaBruteKick = UI.aaBruteKick, aaRandomPitch = UI.aaRandomPitch, aaDualLag = UI.aaDualLag, aaFakePitch = UI.aaFakePitch,
+    aaMoveAdaptive = UI.aaMoveAdaptive, aaYawFlip = UI.aaYawFlip, aaYawFlipThresh = UI.aaYawFlipThresh,
+    aaYawFollow = UI.aaYawFollow, aaYawFollowGain = UI.aaYawFollowGain,
+    cmbManualLeftMode = UI.cmbManualLeftMode,
+    cmbManualRightMode = UI.cmbManualRightMode,
+    cmbManualBackMode = UI.cmbManualBackMode,
+    nsEnabled = UI.nsEnabled, nsWaitSeed = UI.nsWaitSeed, nsThreshold = UI.nsThreshold, nsTimeout = UI.nsTimeout,
+    nsAirEnabled = UI.nsAirEnabled, nsAirHc = UI.nsAirHc, ffEnabled = UI.ffEnabled, ffMethod = UI.ffMethod,
+    ffSpeed = UI.ffSpeed, ffTicks = UI.ffTicks, ffAngle = UI.ffAngle, ffVelCheck = UI.ffVelCheck,
+    ffMaxVel = UI.ffMaxVel, ffUnchoke = UI.ffUnchoke, lbyEnabled = UI.lbyEnabled, lbTol = UI.lbTol,
+    asEnabled = UI.asEnabled, asHc = UI.asHc, exChams = UI.exChams, exPriority = UI.exPriority,
+    exMaxDesync = UI.exMaxDesync, exLagPeek = UI.exLagPeek, exLagTicks = UI.exLagTicks, exAutoFlush = UI.exAutoFlush,
+    exWbScan = UI.exWbScan, exWbDmg = UI.exWbDmg, exWbMaxWalls = UI.exWbMaxWalls, exWbRender = UI.exWbRender,
+    exWbBaim = UI.exWbBaim, hmEnabled = UI.hmEnabled, aaShowFake = UI.aaShowFake, seedHud = UI.seedHud,
+    ctEnabled = UI.ctEnabled, ctText = UI.ctText, ctAnim = UI.ctAnim, ctSpeed = UI.ctSpeed, talkEnabled = UI.talkEnabled,
+    rsEngine = UI.rsEngine, rsMode = UI.rsMode, rsTakeover = UI.rsTakeover, rsLead = UI.rsLead,
+    rsMaxOff = UI.rsMaxOff, rsCands = UI.rsCands, rsFixPitch = UI.rsFixPitch, rsSafeFd = UI.rsSafeFd,
+    rsRollMode = UI.rsRollMode, rsLeanThr = UI.rsLeanThr, rsPBrute = UI.rsPBrute, rsPMisses = UI.rsPMisses,
+    btEnabled = UI.btEnabled, btWindow = UI.btWindow,
+    pkEnabled = UI.pkEnabled, pkDist = UI.pkDist, pkMinDmg = UI.pkMinDmg,
+    pkMaxMs = UI.pkMaxMs, pkAbortHp = UI.pkAbortHp, pkReturn = UI.pkReturn, pkBlind = UI.pkBlind,
+}
+
+local function getConfig()
+    local data = {}
+    for k, handle in pairs(UI_ELEMENTS) do
+        local ok, val = pcall(handle.get, handle)
+        if ok then data[k] = val end
+    end
+    return data
+end
+
+local function applyConfig(data)
+    if type(data) ~= "table" then return end
+    for k, v in pairs(data) do
+        local handle = UI_ELEMENTS[k]
+        if handle then pcall(handle.set, handle, v, true) end
+    end
+    aaDirty = true
+    nsLastLowTime = nil
+    lastPrioritySig = ""
+    aaClearCache()
+    for _, r in pairs(rs) do
+        if r.applied and r.ent then pcall(plist.reset, r.ent) end
+        r.applied, r.own, r.bmiss, r.omiss = false, false, 0, 0
+        r.pc, r.yw, r.pf, r.sf, r.ba = nil, false, false, false, false
+        r.wbApplied, r.wbHb, r.wbPrio, r.wbKey = false, nil, nil, nil
+    end
+    for _, s in pairs(RES) do
+        s.misses, s.consecutiveMisses, s.angleIndex = 0, 0, 1
+        s.lastApplied, s.lastMissAngle = nil, nil
+        s.stableLbyCount, s.lbySamples = 0, {}
+        s.forceBodyBaim = false
+    end
+    for k in pairs(hbCache) do hbCache[k] = nil end
+    rsPingCache.t = 0
+    if updateClantag then pcall(updateClantag) end
+end
+
+secCfg:new_button("✓ Apply Preset", function()
+    local pName = UI.presetCombo:get()
+    if PRESETS[pName] then
+        applyConfig(PRESETS[pName])
+        notify("Config", "Loaded: "..pName, 3, true)
+    end
+end)
+secCfg:new_button("💾 Save Config", function()
+    local name = "🧡ConeLove🧡.lua_" .. tostring(UI.cfgNameBox:get())
+    if database and database.write then
+        pcall(database.write, name, getConfig()); pcall(database.flush)
+        notify("Config", "Saved: "..name, 3, true)
+    end
+end)
+secCfg:new_button("📂 Load Config", function()
+    local name = "🧡ConeLove🧡.lua_" .. tostring(UI.cfgNameBox:get())
+    if database and database.read then
+        local ok, data = pcall(database.read, name)
+        if ok and data then applyConfig(data); notify("Config", "Loaded: "..name, 3, true) end
+    end
+end)
+
+-- Async config + memory load
+task.spawn(function()
+    task.wait(1.5)
+    for _ = 1, 20 do
+        if memLoad() then break end
+        task.wait(0.5)
+    end
+    if not memLoaded then print("[mem] память не загружена") end
+    local okA, errA = pcall(AI.load)
+    if not okA then print("[AI] ошибка загрузки: " .. tostring(errA)) end
+    local nu = 0
+    for _ in pairs(mem.users) do nu = nu + 1 end
+    print(string.format("[v28.6] AI shots loaded: %d | players in memory: %d", AI.n, nu))
+    print("[v28.6] memory loaded: " .. tostring(memLoaded))
+    if database and database.read then
+        local ok, data = pcall(database.read, "🧡ConeLove🧡.lua_" .. tostring(UI.cfgNameBox:get()))
+        if ok and data then applyConfig(data); print("[v28.6] config applied") end
+    end
+end)
+
+-- DRAWING
+local wmText = Drawing.new("Text")
+wmText.Size = 14; wmText.Font = 0; wmText.Color = color(255,255,255)
+wmText.Outline = true; wmText.Position = vector(20, 20); wmText.Text = "🧡ConeLove🧡.lua v28.6"
+
+local dbgText = Drawing.new("Text")
+dbgText.Size = 14; dbgText.Font = 0; dbgText.Color = color(0,255,100)
+dbgText.Outline = true; dbgText.Center = true
+
+local seedText = Drawing.new("Text")
+seedText.Size = 14; seedText.Font = 0; seedText.Color = color(255,255,255)
+seedText.Outline = true; seedText.Position = vector(20, 40)
+
+local rsHudText = Drawing.new("Text")
+rsHudText.Size = 13; rsHudText.Font = 0; rsHudText.Outline = true
+rsHudText.Position = vector(20, 62); rsHudText.Visible = false
+rsHudText.Color = Color3.fromRGB(34, 197, 94)
+
+local aaHudText = Drawing.new("Text")
+aaHudText.Size = 13; aaHudText.Font = 0; aaHudText.Outline = true
+aaHudText.Position = vector(20, 82); aaHudText.Visible = false
+aaHudText.Color = Color3.fromRGB(161, 161, 170)
+print("[v28.6] drawings created")
+wmText.Position = vector(20, 70)
+seedText.Position = vector(20, 90)
+aaHudText.Position = vector(20, 132)
+
+-- CLANTAG
+updateClantag = function()
+    if not UI.ctEnabled:get() then
+        if lastClantagState ~= "disabled" then
+            pcall(clantag.reset); lastClantagState = "disabled"
+        end
+        return
+    end
+    local txt = UI.ctText:get() or "🧡ConeLove🧡.lua"
+    local anim = string.lower(UI.ctAnim:get() or "marquee")
+    local speedSec = (UI.ctSpeed:get() or 300) / 1000
+    local stateStr = txt .. "|" .. anim .. "|" .. tostring(speedSec)
+    if stateStr ~= lastClantagState then
+        pcall(clantag.set, txt, anim, speedSec)
+        lastClantagState = stateStr
+    end
+end
+UI.ctEnabled:set_callback(updateClantag); UI.ctText:set_callback(updateClantag)
+UI.ctAnim:set_callback(updateClantag);    UI.ctSpeed:set_callback(updateClantag)
+
+-- HELPERS
+local function getLocalRootPos()
+    local ok, lp = pcall(entity.get_local_player)
+    if not ok or not lp then return nil end
+    local okP, pos = pcall(entity.get_player_position, lp)
+    if okP and typeof(pos) == "Vector3" then return pos end
+    return nil
+end
+
+local function getNearestEnemyPos(fromPos)
+    local now = clock()
+    if nearestCache.pos and (now - nearestCache.t) < NEAREST_TTL then
+        return nearestCache.pos
+    end
+    local ok, enemies = pcall(entity.get_enemies)
+    if not ok or type(enemies) ~= "table" then return nil end
+    local bestPos, bestDist = nil, math.huge
+    for _, plr in ipairs(enemies) do
+        local okAlive, alive = pcall(entity.is_alive, plr)
+        if okAlive and alive then
+            local okP, hPos = pcall(entity.get_player_hitbox_position, plr, "head")
+            if okP and typeof(hPos) == "Vector3" then
+                local d = (hPos - fromPos).Magnitude
+                if d < bestDist then bestDist = d; bestPos = hPos end
+            end
+        end
+    end
+    nearestCache = { t = now, pos = bestPos }
+    return bestPos
+end
+
+local function computeFreestandingSide(rootPos, enemyPos)
+    local now = clock()
+    if (now - freestandCache.t) < FREESTAND_TTL then return freestandCache.side end
+    if not rootPos or not enemyPos or type(trace) ~= "table" or type(trace.line) ~= "function" then
+        return 1
+    end
+    local toEnemy = Vector3.new(enemyPos.X - rootPos.X, 0, enemyPos.Z - rootPos.Z)
+    if toEnemy.Magnitude < 0.01 then return 1 end
+    local forward = toEnemy.Unit
+    local right = Vector3.new(-forward.Z, 0, forward.X)
+    local eye = rootPos + Vector3.new(0, 1.5, 0)
+    local leftScore, rightScore = 0, 0
+    for _, off in ipairs({1.2, 2.2, 3.2}) do
+        local okL, fracL = pcall(trace.line, eye - right * off, enemyPos)
+        local okR, fracR = pcall(trace.line, eye + right * off, enemyPos)
+        leftScore  = leftScore  + ((okL and type(fracL) == "number") and fracL or 1)
+        rightScore = rightScore + ((okR and type(fracR) == "number") and fracR or 1)
+    end
+    local side = 1
+    if rightScore + 0.15 < leftScore then side = -1; aaState.freeSide = "R"
+    elseif leftScore + 0.15 < rightScore then side = 1; aaState.freeSide = "L"
+    else aaState.freeSide = "R" end
+    freestandCache = { t = now, side = side }
+    return side
+end
+
+local function updateAASide(now)
+    local side
+    if UI.aaFreestand:get() then
+        local root = getLocalRootPos()
+        local enemy = root and getNearestEnemyPos(root)
+        if root and enemy then side = computeFreestandingSide(root, enemy)
+        else side = 1 end
+    elseif UI.aaAutoFlip:get() then
+        local flipSec = (UI.aaAutoFlipMs:get() or 180) / 1000
+        if (now - aaState.lastFlipTime) >= flipSec then
+            aaState.lastFlipTime = now
+            aaState.flipSide = -aaState.flipSide
+        end
+        side = aaState.flipSide
+    else
+        side = 1
+    end
+    aaState.desyncSide = side
+    return side
+end
+
+local function updateAASideEnhanced(now, manualMode)
+    local base = updateAASide(now)
+    if UI.aaMoveAdaptive:get() and aaMotion.strafeSide ~= 0 then
+        base = -aaMotion.strafeSide
+        aaState.freeSide = base < 0 and "R" or "L"
+    end
+    if UI.aaYawFlip:get() then
+        local thr = UI.aaYawFlipThresh:get() or 180
+        if math.abs(aaMotion.yawVel) > thr then
+            local t = clock()
+            if t - (aaState.lastYawFlipTime or 0) > 0.1 then
+                aaState.lastYawFlipTime = t
+                base = -base
+                aaState.freeSide = base < 0 and "R" or "L"
+            end
+        end
+    end
+
+    if UI.aaInv:get() then base = -base end
+
+    if manualMode == "Left" then
+        base = 1
+        aaState.freeSide = "L"
+    elseif manualMode == "Right" then
+        base = -1
+        aaState.freeSide = "R"
+    end
+
+    aaState.desyncSide = base
+    return base
+end
+
+local ANGLES_PRIMARY = {
+    86, -86, 58, -58, 120, -120, 30, -30, 150, -150,
+    90, -90, 180, -100, 100, -65, 65, -45, 45, 0
+}
+
+local function getRes(slot)
+    local s = RES[slot]
+    if not s then
+        s = {
+            misses = 0, hits = 0, consecutiveMisses = 0,
+            angleIndex = 1, lastApplied = nil, lastMissAngle = nil,
+            appliedPitch = nil, appliedBaim = nil, appliedHitboxes = nil, appliedHc = nil,
+            lastYaw = nil, lastYawT = nil, yawVel = 0,
+            lbySamples = {}, stableLbyCount = 0,
+            lastSeen = clock(), lastDmgCheck = 0, forceBodyBaim = false,
+            btYaw = nil, btApplied = false,
+        }
+        RES[slot] = s
+    end
+    return s
+end
+
+local function getEyePos()
+    local ok, a, b, c = pcall(client.eye_position)
+    if ok then
+        if typeof(a) == "Vector3" then return a end
+        if type(a) == "number" and type(b) == "number" and type(c) == "number" then
+            return Vector3.new(a, b, c)
+        end
+    end
+    -- запасной вариант: позиция своей головы
+    local okL, lp = pcall(entity.get_local_player)
+    if okL and lp then
+        local okH, hp = pcall(entity.get_player_hitbox_position, lp, "head")
+        if okH and typeof(hp) == "Vector3" then return hp end
+    end
+    return nil
+end
+
+local function getDistance(enemy, eyePos)
+    local eye = eyePos or getEyePos()
+    if not eye then return 0 end
+    local okH, hp = pcall(entity.get_player_hitbox_position, enemy, "head")
+    if okH and typeof(hp) == "Vector3" then return (hp - eye).Magnitude end
+    return 0
+end
+
+local function probeHitboxesRaw(enemy)
+    local eye = getEyePos()
+    if not eye then return nil end
+
+    local okH, headPos = pcall(entity.get_player_hitbox_position, enemy, "head")
+    if okH and typeof(headPos) == "Vector3" then
+        local okTr, frac = pcall(trace.line, eye, headPos)
+        if okTr and type(frac) == "number" and frac >= 0.99 then
+            return {
+                visible = {"head"}, wallbang = nil,
+                priority = {"head", "chest", "pelvis", "arms", "legs"},
+                headVisible = true, anyVisible = true, torsoVisible = false,
+                bestHb = "head",
+            }
+        end
+    end
+
+    local visible, visibleSet = {}, {}
+    for _, hb in ipairs({"chest", "pelvis", "arms", "legs"}) do
+        local okP, hp = pcall(entity.get_player_hitbox_position, enemy, hb)
+        if okP and typeof(hp) == "Vector3" then
+            local okTr, frac = pcall(trace.line, eye, hp)
+            if okTr and type(frac) == "number" and frac >= 0.99 then
+                visible[#visible + 1] = hb
+                visibleSet[hb] = true
+            end
+        end
+    end
+
+    local torsoVisible = (visibleSet["chest"] or visibleSet["pelvis"]) == true
+    local nVis = #visible
+    local wbList = {}
+
+    if nVis < 2 and UI.rWallbang:get() then
+        local wbThr = UI.rWallbangDmg:get() or 10
+        local dlBody = damageInfo()
+        if dlBody then wbThr = math.max(wbThr, math.min(dlBody * 0.6, 30)) end
+        for _, hb in ipairs({"head", "chest", "pelvis"}) do
+            if not visibleSet[hb] then
+                local okD, dmg, isWb, walls = pcall(rage.get_damage, eye, enemy, hb)
+                if okD and isWb and type(dmg) == "number" and dmg >= wbThr then
+                    wbList[#wbList + 1] = { hb = hb, dmg = dmg, walls = walls or 1 }
+                end
+            end
+        end
+        if #wbList > 1 then
+            table.sort(wbList, function(a, b) return a.dmg > b.dmg end)
+        end
+    end
+
+    local priority, addedSet = {}, {}
+    for _, hb in ipairs(VIS_PRIORITY) do
+        if visibleSet[hb] then
+            priority[#priority + 1] = hb; addedSet[hb] = true
+        end
+    end
+    for _, wb in ipairs(wbList) do
+        if not addedSet[wb.hb] then
+            priority[#priority + 1] = wb.hb; addedSet[wb.hb] = true
+        end
+    end
+    for _, hb in ipairs(VIS_PRIORITY) do
+        if not addedSet[hb] then
+            priority[#priority + 1] = hb; addedSet[hb] = true
+        end
+    end
+
+    return {
+        visible = visible,
+        wallbang = wbList[1],
+        priority = priority,
+        headVisible = visibleSet["head"] == true,
+        anyVisible = nVis > 0,
+        torsoVisible = torsoVisible,
+        bestHb = priority[1],
+    }
+end
+
+local function getHbProbe(enemy, maxAge)
+    if enemy == nil then return nil end
+    maxAge = maxAge or 0.15
+    local now = clock()
+    local c = hbCache[enemy]
+    if c and (now - c.t) < maxAge then return c.result end
+    local result = probeHitboxesRaw(enemy)
+    hbCache[enemy] = { t = now, result = result }
+    return result
+end
+
+local function analyzeTarget(enemy, s, now)
+    local ok, info = pcall(entity.get_info, enemy)
+    if not ok or not info or not info.is_alive then return nil end
+    local okA, pitch, yaw = pcall(entity.get_player_angles_deg, enemy)
+    local okL, lby = pcall(entity.get_player_lby_deg, enemy)
+    if not okA or not okL or not yaw or not lby then return nil end
+
+    if btCfg.enabled then
+        local key = enemy
+        local okAn, anim = pcall(entity.get_anim_state, enemy)
+        local des = (okAn and anim and tonumber(anim.desync)) or 0
+        btPush(key, now, yaw, lby, pitch, des)
+    end
+
+    if s.lastYaw and s.lastYawT and (now - s.lastYawT) > 0.001 then
+        s.yawVel = wrap180(yaw - s.lastYaw) / (now - s.lastYawT)
+    end
+    s.lastYaw = yaw; s.lastYawT = now
+
+    table.insert(s.lbySamples, lby)
+    if #s.lbySamples > 5 then table.remove(s.lbySamples, 1) end
+    local stable = false
+    if #s.lbySamples >= 4 then
+        local first, last = s.lbySamples[1], s.lbySamples[#s.lbySamples]
+        if math.abs(wrap180(first - last)) < 3 then
+            s.stableLbyCount = s.stableLbyCount + 1
+            stable = s.stableLbyCount >= 3
+        else s.stableLbyCount = 0 end
+    end
+
+    local twist = 0
+    local okT, tw = pcall(entity.get_player_twist_deg, enemy)
+    if okT and tw then twist = tw end
+
+    local desyncMag, desyncDir = 0, 0
+    local okAn, anim = pcall(entity.get_anim_state, enemy)
+    if okAn and anim and anim.desync then
+        desyncMag = math.min(math.abs(tonumber(anim.desync) or 0), 60)
+        if anim.eye_angles_y and anim.goal_feet_yaw then
+            desyncDir = wrap180(anim.eye_angles_y - anim.goal_feet_yaw) > 0 and 1 or -1
+        end
+    end
+    if UI.rTwist:get() and math.abs(twist) > 20 then
+        desyncDir = twist > 0 and 1 or -1
+    end
+
+    local yawDeviation = math.abs(wrap180(yaw - lby))
+    local extremeYaw = yawDeviation > 120
+    s.lastSeen = now
+    return {
+        info = info, pitch = pitch, yaw = yaw, lby = lby,
+        speed = tonumber(info.speed) or 0, twist = twist,
+        stable = stable, yawVel = s.yawVel,
+        desyncMag = desyncMag, desyncDir = desyncDir,
+        extremeYaw = extremeYaw, yawDeviation = yawDeviation,
+    }
+end
+
+local function applyResolver(enemy, slot, now, targetProbe)
+    local s = getRes(slot)
+    local ctx = analyzeTarget(enemy, s, now)
+    if not ctx then return end
+
+    local pname = ctx.info.name or tostring(enemy)
+    local pstate = ctx.info.state or "stand"
+
+    if rsCfg.stockHybrid then
+        local memRec = memGet(pname, pstate)
+        local wantStock = (memRec and memRec.n >= 3 and abs(memRec.o) < 12) and true or false
+        if wantStock and s.misses == 0 then
+            pcall(plist.set, enemy, "Force body yaw", false)
+            s.lastApplied = nil; s.appliedBaim = nil
+            return
+        end
+    end
+
+    local dist = getDistance(enemy)
+    local baseLbyOffset = wrap180(ctx.lby - ctx.yaw)
+
+    local userAggr = (UI.rAggression:get() or 75) / 100
+    local aggression = 0.7 + userAggr * 1.3
+    if s.misses >= 1 then aggression = aggression + 0.15 end
+    if s.misses >= 2 then aggression = aggression + 0.20 end
+    if s.misses >= 3 then aggression = aggression + 0.30 end
+    if s.misses >= 5 then aggression = aggression + 0.40 end
+    if s.consecutiveMisses >= 2 then aggression = aggression + 0.20 end
+    if s.consecutiveMisses >= 3 then aggression = aggression + 0.30 end
+    if dist < 600 then aggression = aggression + 0.15 end
+    if math.abs(ctx.twist) > 35 then aggression = aggression + 0.20 end
+    if ctx.desyncMag > 40 then aggression = aggression + 0.15 end
+    if ctx.extremeYaw then aggression = aggression + 0.25 end
+
+    local animAdj = 0
+    if UI.rAnimDesync:get() and ctx.desyncMag > 5 then
+        animAdj = ctx.desyncDir * ctx.desyncMag
+    end
+
+    local predOffset = 0
+    if UI.rPredict:get() and math.abs(ctx.yawVel) > 25 then
+        local chokeT = 14 * 0.015625
+        local okCk, ck = pcall(globals.choke_ticks)
+        if okCk and type(ck) == "number" and ck > 0 then chokeT = ck * 0.015625 end
+        predOffset = clamp(ctx.yawVel * chokeT * (0.6 + aggression * 0.4), -60, 60)
+    end
+
+    local bestOffset
+    local usedStable, usedExtreme = false, false
+    local forceBruteFirst = UI.rStartAggr:get() and s.misses == 0 and not ctx.stable
+
+    if ctx.stable and s.misses < 2 and not forceBruteFirst then
+        bestOffset = wrap180(baseLbyOffset + animAdj)
+        usedStable = true; s.angleIndex = 1
+    end
+    if not usedStable and ctx.extremeYaw and s.misses >= 1 then
+        local yawDir = wrap180(ctx.yaw - ctx.lby) > 0 and 1 or -1
+        bestOffset = wrap180(ctx.yaw + yawDir * 30 + predOffset * 0.5)
+        s.angleIndex = math.min(s.misses, #ANGLES_PRIMARY); usedExtreme = true
+    end
+    if not usedStable and not usedExtreme then
+        if s.misses >= 1 or forceBruteFirst then
+            local idx = s.misses >= 1 and math.min(s.misses, #ANGLES_PRIMARY) or 1
+            local ang = ANGLES_PRIMARY[idx]
+            if s.consecutiveMisses >= 2 and s.lastMissAngle then
+                local wantSign = s.lastMissAngle > 0 and -1 or 1
+                if ang ~= 0 and (ang > 0) ~= (wantSign > 0) then ang = -ang end
+            end
+            s.angleIndex = idx
+            bestOffset = wrap180(baseLbyOffset + ang + animAdj + predOffset)
+        else
+            if ctx.desyncMag > 20 or math.abs(ctx.twist) > 25 then
+                local dir = ctx.desyncDir ~= 0 and ctx.desyncDir or 1
+                local firstAngle = dir * math.min(ctx.desyncMag + 10, 86)
+                bestOffset = wrap180(baseLbyOffset + firstAngle + animAdj + predOffset)
+            else
+                bestOffset = wrap180(baseLbyOffset + animAdj + predOffset)
+            end
+            s.angleIndex = 1
+        end
+    end
+    if not usedStable and s.misses == 0 and math.abs(ctx.yawVel) > 100 then
+        bestOffset = wrap180(baseLbyOffset + predOffset * 2.0)
+    end
+
+    if btCfg.enabled and math.abs(ctx.yawVel) > 60 then
+        local okLat, lat = pcall(client.latency)
+        local pingOffset = (okLat and type(lat) == "number" and btCfg.pingComp) and lat or 0
+        local targetTime = now - pingOffset - 0.016
+        local btRec = btFindBest(enemy, targetTime, ctx.yaw)
+        if btRec then
+            local btOffset = wrap180(btRec.lby - btRec.yaw)
+            if abs(wrap180(btOffset - baseLbyOffset)) > 15 then
+                bestOffset = wrap180(baseLbyOffset + wrap180(btRec.yaw - ctx.yaw))
+                s.btApplied = true
+                s.btYaw = btRec.yaw
+            else
+                s.btApplied = false
+            end
+        else
+            s.btApplied = false
+        end
+    else
+        s.btApplied = false
+    end
+
+    if rsCfg.persistMemory and s.misses >= 2 then
+        local memRec = memGet(pname, pstate)
+        if memRec and memRec.n >= 2 and abs(wrap180(memRec.o - bestOffset)) > 20 then
+            bestOffset = wrap180(memRec.o)
+        end
+    end
+
+    if UI.exPriority:get() then pcall(plist.set, enemy, "High priority", true) end
+    if s.lastApplied ~= bestOffset then
+        pcall(plist.set, enemy, "Force body yaw", true)
+        pcall(plist.set, enemy, "Override yaw offset", bestOffset)
+        s.lastApplied = bestOffset
+    end
+
+    local dlBody, dlHead = damageInfo()
+
+    local desiredPitch = nil
+    local pMode = UI.rPitchMode:get()
+    if pMode == "Auto" then
+        if s.misses >= UI.rPitchAfter:get() then desiredPitch = "Down" end
+    elseif pMode ~= "Off" then desiredPitch = pMode end
+    if s.appliedPitch ~= desiredPitch then
+        if desiredPitch then
+            pcall(plist.set, enemy, "Force pitch", true)
+            pcall(plist.set, enemy, "Force pitch value", desiredPitch)
+        else pcall(plist.set, enemy, "Force pitch", false) end
+        s.appliedPitch = desiredPitch
+    end
+
+    local prioMode = UI.rHitboxPri:get()
+    local priorityList
+    local preferVis = UI.rPreferVis:get() == true
+
+    if preferVis then
+        local probe = targetProbe or getHbProbe(enemy)
+        if probe and probe.priority then
+            priorityList = probe.priority
+            s.forceBodyBaim = probe.wallbang ~= nil and not probe.headVisible
+        end
+    end
+
+    if not priorityList then
+        if s.misses >= 5 or s.consecutiveMisses >= 4 then
+            priorityList = {"pelvis", "chest", "head", "arms", "legs"}
+        elseif dist > 900 then priorityList = {"chest", "pelvis", "head", "arms", "legs"}
+        elseif prioMode == "Limbs First (Arms/Legs)" then priorityList = {"arms", "legs", "pelvis", "chest", "head"}
+        elseif prioMode == "Default (Head/Chest)" then priorityList = {"head", "chest", "pelvis", "arms", "legs"}
+        else priorityList = {"pelvis", "chest", "head", "arms", "legs"} end
+    end
+
+    local prioSig = prioMode .. tostring(dist > 900) .. tostring(s.forceBodyBaim)
+        .. tostring(s.misses >= 5) .. tostring(preferVis) .. (priorityList[1] or "?")
+    if prioSig ~= lastPrioritySig then
+        pcall(rage.override_hitbox_priority, priorityList)
+        lastPrioritySig = prioSig
+    end
+    if UI.rWallbang:get() and s.appliedHitboxes ~= prioSig then
+        pcall(plist.set, enemy, "Override hitboxes", ALL_HITBOXES)
+        s.appliedHitboxes = prioSig
+    end
+
+    local baseHc = UI.rHitchance:get()
+    local finalHc = baseHc
+    if s.forceBodyBaim then finalHc = baseHc
+    elseif dist > 800 then finalHc = math.max(baseHc, 85)
+    elseif dist > 500 then finalHc = math.max(baseHc, 70) end
+    if s.appliedHc ~= finalHc then
+        pcall(rage.override_hitchance, finalHc); s.appliedHc = finalHc
+    end
+
+    local hp = ctx.info.health or 100
+    local desiredBaim = "-"
+    local baimAfter = UI.rBaimAfter:get()
+    local baimHpThr = UI.rBaimHp:get()
+    if dlBody and dlBody > 0 then
+        baimHpThr = math.max(baimHpThr, math.min(80, dlBody * 0.9))
+    end
+    if dist > 900
+       or (baimAfter > 0 and s.misses >= baimAfter)
+       or (baimHpThr > 0 and hp > 0 and hp <= baimHpThr)
+       or s.forceBodyBaim
+       or s.misses >= 5
+       or s.consecutiveMisses >= 4
+    then desiredBaim = "Force" end
+    if s.appliedBaim ~= desiredBaim then
+        pcall(plist.set, enemy, "Override prefer body aim", desiredBaim)
+        s.appliedBaim = desiredBaim
+    end
+
+    if rsCfg.persistMemory then
+        pcall(memPut, pname, pstate, bestOffset, ctx.pitch)
+    end
+end
+
+local function decayMisses(now)
+    local decaySec = UI.rMissDecay:get() or 3
+    for slot, s in pairs(RES) do
+        if s.misses > 0 and (now - s.lastSeen) > decaySec then
+            s.misses = 0; s.consecutiveMisses = 0
+            s.angleIndex = 1; s.lastApplied = nil; s.lastMissAngle = nil
+            s.stableLbyCount = 0; s.lbySamples = {}
+        end
+        if (now - s.lastSeen) > 8 then RES[slot] = nil end
+    end
+end
+
+local function updateNoSpread(t, now, targetProbe)
+    if not UI.nsEnabled:get() then
+        nsLastLowTime = nil; pcall(rage.override_enabled, true); return
+    end
+    if not t or not t.player then pcall(rage.override_enabled, true); return end
+    local okLp, lp = pcall(entity.get_local_player)
+    local inAir = false
+    if okLp and lp then
+        local okG, g = pcall(movement.is_grounded, lp)
+        inAir = okG and not g
+    end
+    if inAir and UI.nsAirEnabled:get() then
+        pcall(rage.override_hitchance, UI.nsAirHc:get())
+        pcall(rage.override_enabled, true); return
+    end
+    if not UI.nsWaitSeed:get() then pcall(rage.override_enabled, true); return end
+
+    local hc = getHitchanceCached(t.player, "head")
+    if hc >= UI.nsThreshold:get() then
+        nsLastLowTime = nil; pcall(rage.override_enabled, true); return
+    end
+
+    local probe = targetProbe or getHbProbe(t.player)
+    if probe then
+        local wbThr = UI.rWallbangDmg:get() or 10
+        local visOK = UI.rPreferVis:get() and (probe.anyVisible or probe.torsoVisible)
+        local wbOK  = UI.rWallbang:get() and probe.wallbang and probe.wallbang.dmg >= wbThr
+        if visOK or wbOK then
+            if probe.priority then pcall(rage.override_hitbox_priority, probe.priority) end
+            nsLastLowTime = nil
+            pcall(rage.override_enabled, true)
+            return
+        end
+    end
+
+    if not nsLastLowTime then nsLastLowTime = now end
+    if ((now - nsLastLowTime) * 1000) >= UI.nsTimeout:get() then
+        pcall(rage.override_enabled, true)
+    else pcall(rage.override_enabled, false) end
+end
+
+local function applyFakeFlick(now, side)
+    local method = UI.ffMethod:get()
+    local spd = math.max(2, math.floor(UI.ffSpeed:get()))
+    local width = math.max(1, math.min(spd, math.floor(UI.ffTicks:get())))
+    local ang = UI.ffAngle:get()
+    local okT, tick = pcall(globals.tickcount)
+    tick = (okT and tick) or 0
+    local cycle = math.floor(tick) % spd
+
+    local skip = false
+    if UI.ffVelCheck:get() then
+        local okLp, lp = pcall(entity.get_local_player)
+        if okLp and lp then
+            local okV, v = pcall(entity.get_player_velocity, lp)
+            if okV and v then
+                local vel = math.sqrt(v.X*v.X + v.Z*v.Z)
+                if vel > UI.ffMaxVel:get() then skip = true end
+            end
+        end
+    end
+
+    local isFlick = (cycle < width) and not skip
+    local flickAng = isFlick and ang or 0
+    local d = UI.aaDesync:get()
+    local baseSide = side < 0 and -1 or 1
+
+    if method == "Fake Desync" then
+        aaCall("bodyYaw", aa.override_body_yaw, true)
+        aaCall("inverter", aa.override_inverter, side < 0)
+        aaCall("desyncLimits", aa.override_desync_limits, 86, 86)
+        if isFlick then aaCall("desync", aa.override_desync, 0, clamp(flickAng * baseSide, -86, 86))
+        else aaCall("desync", aa.override_desync, 0, 0) end
+    elseif method == "Limits" then
+        aaCall("bodyYaw", aa.override_body_yaw, true)
+        if isFlick then
+            local mag = clamp(math.abs(flickAng), 0, 86)
+            if baseSide < 0 then aaCall("inverter", aa.override_inverter, false); aaCall("desyncLimits", aa.override_desync_limits, mag, 0)
+            else aaCall("inverter", aa.override_inverter, true); aaCall("desyncLimits", aa.override_desync_limits, 0, mag) end
+        else
+            aaCall("inverter", aa.override_inverter, side < 0)
+            aaCall("desyncLimits", aa.override_desync_limits, d, d)
+        end
+    else
+        aaCall("bodyYaw", aa.override_body_yaw, true)
+        aaCall("inverter", aa.override_inverter, side < 0)
+        aaCall("desyncLimits", aa.override_desync_limits, d, d)
+        if isFlick then
+            aaCall("yawOffset", aa.override_yaw_offset, flickAng * baseSide)
+            if UI.ffUnchoke:get() and cycle == 0 then pcall(aa.unchoke) end
+        else aaCall("yawOffset", aa.override_yaw_offset, 0) end
+    end
+end
+
+local function updateAutoStop(t)
+    if not UI.asEnabled:get() then
+        if isStopping then
+            local okLp, lp = pcall(entity.get_local_player)
+            if okLp and lp and lp.Character then
+                local hum = lp.Character:FindFirstChildOfClass("Humanoid")
+                if hum then hum.WalkSpeed = walkSpeedOrig end
+            end
+            isStopping = false
+        end
+        return
+    end
+    local okLp, lp = pcall(entity.get_local_player)
+    if not okLp or not lp or not lp.Character then return end
+    local hum = lp.Character:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return end
+    local hc = 100
+    if t and t.player then hc = getHitchanceCached(t.player, "head") end
+    if hc < UI.asHc:get() then
+        if not isStopping then
+            walkSpeedOrig = hum.WalkSpeed
+            if walkSpeedOrig <= 0 then walkSpeedOrig = 21 end
+            isStopping = true
+        end
+        hum.WalkSpeed = 0
+    elseif isStopping then
+        hum.WalkSpeed = walkSpeedOrig
+        isStopping = false
+    end
+end
+
+-- ============================================================
+-- ADAPTIVE RESOLVER CORE
+-- ============================================================
+local function pbucket(p, thr)
+    thr = thr or 45
+    if type(p) ~= "number" then return 2 end
+    if p < -thr then return 1 elseif p > thr then return 3 end
+    return 2
+end
+
+local function new_rec(name)
+    return {
+        name = name, ticks = 0, state = "Stand", speed = 0,
+        last_yaw = nil, ema_des = 0, side = 0, last_flip = 0, ints = {},
+        yaw_now = 0, pitch_now = 0, des_now = 0, lby = nil, dd = nil, tw = nil, duck = nil,
+        dk = {}, fd_until = nil, yc = {}, ys = {}, yi = 0, yref = nil,
+        ysg = nil, yj1 = nil, yj2 = nil, yj3 = nil, yjit = false, ph = {}, pi = 0,
+    }
+end
+
+local function intel_update(rec, e, now)
+    local oka, pitch, yaw = pcall(entity.get_player_angles_deg, e)
+    local oki, info = pcall(entity.get_info, e)
+    local okn, anim = pcall(entity.get_anim_state, e)
+    rec.ticks = rec.ticks + 1
+
+    if oki and type(info) == "table" then
+        rec.state = info.state or rec.state
+        rec.speed = info.speed or 0
+        rec.lby = tonumber(info.lby)
+        rec.dd  = tonumber(info.desync_delta)
+        rec.tw  = tonumber(info.twist_deg)
+        local duck = info.is_crouching == true
+        if rec.duck ~= nil and duck ~= rec.duck then
+            rec.dk[#rec.dk + 1] = now
+            while rec.dk[1] and now - rec.dk[1] > 77 do table.remove(rec.dk, 1) end
+            if #rec.dk >= 3 then rec.fd_until = now + 96; rec.dk = {} end
+        end
+        rec.duck = duck
+    end
+    if rec.lby == nil then
+        local okl, l = pcall(entity.get_player_lby_deg, e); if okl then rec.lby = tonumber(l) end
+    end
+    if rec.tw == nil then
+        local okt, v = pcall(entity.get_player_twist_deg, e); if okt then rec.tw = tonumber(v) end
+    end
+
+    if oka and type(yaw) == "number" and type(pitch) == "number" then
+        local yi = (rec.yi % 16) + 1; rec.yi = yi
+        rec.yc[yi] = math.cos(math.rad(yaw))
+        rec.ys[yi] = math.sin(math.rad(yaw))
+        local sc, ss = 0, 0
+        for i = 1, #rec.yc do sc = sc + rec.yc[i]; ss = ss + rec.ys[i] end
+        rec.yref = (sc*sc + ss*ss > 0.01) and math.deg(math.atan2(ss, sc)) or yaw
+
+        if rec.last_yaw then
+            local d = wrap180(yaw - rec.last_yaw)
+            if math.abs(d) >= 25 then
+                local sg = d > 0 and 1 or -1
+                if rec.ysg and rec.ysg ~= sg then
+                    rec.yj3, rec.yj2, rec.yj1 = rec.yj2, rec.yj1, now
+                end
+                rec.ysg = sg
+            end
+        end
+        rec.yjit = rec.yj3 ~= nil and (now - rec.yj3) <= 20
+        local pi = (rec.pi % 16) + 1; rec.pi = pi
+        rec.ph[pi] = pitch
+        rec.yaw_now, rec.pitch_now = yaw, pitch
+        rec.last_yaw = yaw
+    end
+
+    if okn and type(anim) == "table" then
+        local eye = anim.eye_angles_y or yaw
+        local des = 0
+        if anim.goal_feet_yaw and eye then des = wrap180(anim.goal_feet_yaw - eye) end
+        rec.des_now = des
+        rec.ema_des = rec.ema_des * 0.97 + math.abs(des) * 0.03
+        local side = 0
+        if des > 10 then side = 1 elseif des < -10 then side = -1 end
+        if side ~= 0 then
+            if rec.side == 0 then rec.last_flip = now
+            elseif side ~= rec.side then
+                rec.ints[#rec.ints + 1] = now - rec.last_flip
+                if #rec.ints > 12 then table.remove(rec.ints, 1) end
+                rec.last_flip = now
+            end
+            rec.side = side
+        end
+    end
+end
+
+local function intel_pattern(rec, now)
+    local n = #rec.ints
+    if n < 4 then return "learning", nil, nil end
+    local sum = 0
+    for i = 1, n do sum = sum + rec.ints[i] end
+    local mean = sum / n
+    local since = now - rec.last_flip
+    local next_in = math.max(0, math.floor(mean - since + 0.5))
+    return (mean <= 2.3 and "jitter" or "periodic"), next_in, -rec.side
+end
+
+local function rs_ping_ticks()
+    local now = clock()
+    if (now - rsPingCache.t) < 1.0 then return rsPingCache.val end
+    local okl, lat = pcall(client.latency)
+    local okt, ti  = pcall(globals.tickinterval)
+    if not okl or type(lat) ~= "number" then return rsPingCache.val end
+    ti = (okt and type(ti) == "number" and ti > 0) and ti or 0.015625
+    rsPingCache.t = now
+    rsPingCache.val = math.max(1, math.floor(lat / ti + 0.5) + 1)
+    return rsPingCache.val
+end
+
+local CAND_W = {
+    dmin = 10, omax = 84, lr = 12, ll = 12, lt = 12,
+    dk = 0.94, dt = 2.0, hit = 1.6, miss = -2.2,
+    bs = 4.5, bw = 18, bp = -3.5, hy = 0.35, sig = 12,
+    pb = 45, pfn = 6, pfs = 0.65, hb = 3, hb0 = 2, raw0 = 14, inv0 = 2
+}
+
+local function rs_scores(r, st) r.sc = r.sc or {}; r.sc[st] = r.sc[st] or {}; return r.sc[st] end
+
+local function key_from_rec(r)
+    return r and r.rec and r.rec.name or nil
+end
+
+-- ===== AI RESOLVER: онлайн-логистический скорер + exploration =====
+-- Глобальные веса (общие для всех игроков) + быстрый per-player bias по бинам угла.
+function AI.bin(st, o, dbi) return (dbi or 0) * 1000 + (AI.st[st] or 5) * 100 + math.floor((o + 90) / 12) end
+
+function AI.logit(r, st, cd, o, x)
+    local F, wf = AI.F, AI.wf
+    local so = o >= 0 and 1 or -1
+    F[1] = cd.p                                                     -- эвристический приоритет
+    F[2] = math.abs(o) / 86                                         -- величина угла
+    F[3] = x.dsd ~= 0 and (so == x.dsd and 1 or -1) or 0            -- совпадение со стороной десинка
+    F[4] = x.lbyo and (1 - math.min(180, math.abs(wrap180(o - x.lbyo))) / 90) or 0
+    F[5] = x.jopp and (so == x.jopp and 1 or -1) or 0               -- противоположная сторона джиттера
+    F[6] = x.air and F[2] or 0
+    local s = AI.wc[cd.k or cd.n] or 0                                      -- насколько "тип кандидата" вообще работает
+    for i = 1, 6 do s = s + wf[i] * F[i] end
+    return s + ((r.aib and r.aib[AI.bin(st, o, x.dbi)]) or 0)
+end
+
+-- Gumbel-шум = Thompson-подобный exploration. Перебрасывается только после выстрела,
+-- иначе угол дёргался бы каждый тик. Чем больше подряд промахов, тем сильнее разброс.
+function AI.noise(r, i)
+    local nz = r.ainz; if not nz then nz = {}; r.ainz = nz end
+    local v = nz[i]
+    if v == nil then
+        v = -math.log(-math.log(math.max(1e-6, math.min(1 - 1e-6, math.random()))))
+        nz[i] = v
+    end
+    return v * (0.06 + 0.07 * math.min(3, r.omiss or 0))
+end
+
+function AI.learn(r, d, y) -- y: 1 = hit, 0 = miss
+    if not (d and d.af and d.n and d.ab) then return end
+    local lr = math.max(0.08, 0.45 / (1 + AI.n / 40))
+    local lp = math.max(0.8, 2.5 / (1 + (r.ain or 0) / 6))
+    local wf, af = AI.wf, d.af
+    local s = AI.wc[d.n] or 0
+    for i = 1, 6 do s = s + wf[i] * af[i] end
+    r.aib = r.aib or {}
+    local b0 = r.aib[d.ab] or 0
+    local g = y - 1 / (1 + math.exp(-(s + b0)))
+    AI.wc[d.n] = clamp((AI.wc[d.n] or 0) * (1 - AI.l2) + lr * g, -4, 4)
+    for i = 1, 6 do wf[i] = clamp(wf[i] * (1 - AI.l2) + lr * g * af[i], -4, 4) end
+    r.aib[d.ab] = clamp(b0 + lp * g, -4, 4)
+    for _, dn in ipairs({ -1, 1 }) do
+        local k = d.ab + dn
+        r.aib[k] = clamp((r.aib[k] or 0) + lp * g * 0.4, -4, 4)
+    end
+    r.ain = (r.ain or 0) + 1; r.ainz = nil
+    AI.n = AI.n + 1; AI.dirty = true
+end
+
+function AI.learnAll(r, d, st, ang, hit)
+    if not (d and d.cl and d.ax) then return end
+    for _, cd in ipairs(d.cl) do
+        if cd.off ~= nil and cd.k then
+            local o = math.floor(wrap180(cd.off) + 0.5)
+            if math.abs(o) <= CAND_W.omax then
+                local dlt = math.abs(wrap180(o - ang))
+                local y, w
+                if hit then
+                    if dlt <= 14 then y, w = 1, 1 else y, w = 0, 0.5 end
+                elseif dlt <= 10 then y, w = 0, 1 end
+                if y then
+                    local s = AI.logit(r, st, cd, o, d.ax)
+                    local g = (y - 1 / (1 + math.exp(-s))) * w * AI.lr * 0.35
+                    AI.wc[cd.k] = clamp((AI.wc[cd.k] or 0) + g, -4, 4)
+                    for i = 1, 6 do AI.wf[i] = clamp(AI.wf[i] + g * AI.F[i], -4, 4) end
+                end
+            end
+        end
+    end
+    AI.dirty = true
+end
+
+function AI.load()
+    if type(database) ~= "table" or type(database.read) ~= "function" then
+        print("[AI] database недоступна"); return
+    end
+    local ok, raw = pcall(database.read, AI.key)
+    if not ok then print("[AI] ошибка чтения: " .. tostring(raw)); return end
+    AI.loaded = true
+    if type(raw) ~= "table" then print("[AI] сохранения нет"); return end
+    if type(raw.wc) == "table" then
+        for k, v in pairs(raw.wc) do
+            if type(k) == "string" and type(v) == "number" then AI.wc[k] = clamp(v, -4, 4) end
+        end
+    end
+    if type(raw.wf) == "table" then
+        for i = 1, 6 do local v = tonumber(raw.wf[i]); if v then AI.wf[i] = clamp(v, -4, 4) end end
+    end
+    AI.n = tonumber(raw.n) or 0
+    print("[AI] загружено, n=" .. AI.n)
+end
+
+function AI.save(force)
+    if not AI.loaded or not AI.dirty then return end
+    local t = clock()
+    if not force and t < AI.saveAt then return end
+    AI.saveAt = t + 30
+    if type(database) ~= "table" or type(database.write) ~= "function" then return end
+    local ok, err = pcall(database.write, AI.key, { wc = AI.wc, wf = AI.wf, n = AI.n })
+    if not ok then print("[AI] ошибка записи: " .. tostring(err)); return end
+    if type(database.flush) == "function" then pcall(database.flush) end
+    AI.dirty = false
+end
+
+local function rs_pick_candidate(r, base, now)
+    local rec = r.rec
+    local yaw = rec.yaw_now
+    if type(yaw) ~= "number" then return nil end
+    local lby, dd, tw = rec.lby, rec.dd, rec.tw
+    local hasd = dd ~= nil and math.abs(dd) >= CAND_W.dmin
+
+    local sig = (rec.yjit and "j" or "s") .. pbucket(rec.pitch_now or 0, CAND_W.pb) .. (hasd and "d" or "n")
+    if sig ~= r.sig then
+        r.sig, r.sig_at = sig, now
+    elseif r.sig_lock ~= sig and (now - (r.sig_at or now)) >= CAND_W.sig then
+        if r.sig_lock ~= nil then r.sc = {} end
+        r.sig_lock = sig
+    end
+
+    local lbyo = (lby ~= nil) and wrap180(lby - yaw) or nil
+    if not rec.yjit and (base == nil or base.raw < CAND_W.lr)
+       and (lbyo == nil or math.abs(lbyo) < CAND_W.ll)
+       and (tw == nil or math.abs(tw) < CAND_W.lt) then
+        r.ci = nil; return nil
+    end
+
+    local maxOff = rsCfg.maxOffset
+    local e = (rec.yjit and rec.yref) and wrap180(yaw - rec.yref) or nil
+    local jOpp = e and (e > 0 and -1 or 1) or nil
+    local dMag = hasd and math.min(math.abs(dd), maxOff) or maxOff
+    local ax = { dsd = rec.side or 0, lbyo = lbyo, jopp = jOpp, air = (rec.state == "Jumping") }
+    local dist = getDistance(r.ent)
+    ax.dbi = dist > 800 and 2 or (dist > AI.far and 1 or 0)
+
+    local cands = {
+        { n = "base",     p = 1.25, off = base and base.off or nil, b = true },
+        { n = "base_inv", p = 0.65, off = base and -base.off or nil, b = true },
+        { n = "lby",      p = 0.85, off = lbyo and math.clamp(lbyo, -maxOff, maxOff) or nil },
+        { n = "lby_inv",  p = 0.45, off = lbyo and math.clamp(-lbyo, -maxOff, maxOff) or nil },
+        { n = "twist",    p = 0.70, off = tw and math.clamp(tw, -maxOff, maxOff) or nil },
+        { n = "jit_opp",  p = 0.90, off = jOpp and (jOpp * dMag) or nil },
+        { n = "max_pos",  p = 0.50, off = maxOff },
+        { n = "max_neg",  p = 0.50, off = -maxOff },
+        { n = "half_pos", p = 0.40, off = math.floor(maxOff * 0.5) },
+        { n = "half_neg", p = 0.40, off = -math.floor(maxOff * 0.5) },
+        { n = "zero",     p = 0.30, off = 0 },
+    }
+
+    if rsCfg.persistMemory then
+        local memName = key_from_rec(r)
+        if memName then
+            local memRec = memGet(memName, rec.state)
+            if memRec and memRec.n >= 1 then
+                cands[#cands + 1] = {
+                    n = "memory", p = 0.70 + memRec.n * 0.15,
+                    off = math.floor(wrap180(memRec.o) + 0.5),
+                }
+            end
+        end
+    end
+    local dtag = ({ [0] = "n", "m", "f" })[ax.dbi]
+    for _, cd in ipairs(cands) do cd.k = cd.n .. dtag end
+    local rt = globals.realtime()
+    if rt - (r.sc_t or 0) >= CAND_W.dt then
+        r.sc_t = rt
+        for _, s in pairs(r.sc or {}) do
+            for k, v in pairs(s) do s[k] = v * CAND_W.dk end
+        end
+        if r.aib then for k, v in pairs(r.aib) do r.aib[k] = v * 0.97 end end
+    end
+
+    local ss  = rs_scores(r, rec.state)
+    local blk = r.blk or {}
+    local best, bestScore, bestOff = nil, -1e9, 0
+
+    for i, cd in ipairs(cands) do
+        if cd.off ~= nil then
+            local o = math.floor(wrap180(cd.off) + 0.5)
+            if math.abs(o) <= CAND_W.omax then
+                local sc
+                if rsCfg.ai then sc = AI.logit(r, rec.state, cd, o, ax) + AI.noise(r, i)
+                else sc = cd.p + (ss[i] or 0) end
+                for _, b in ipairs(blk) do
+                    if b.e > rt and math.abs(wrap180(o - b.o)) < CAND_W.bw then
+                        sc = sc + CAND_W.bp; break
+                    end
+                end
+                if i == r.ci then sc = sc + CAND_W.hy end
+                if sc > bestScore then best, bestScore, bestOff = i, sc, o end
+            end
+        end
+    end
+    if not best then return nil end
+    r.ci = best
+    local chosen = cands[best]
+    local d = {
+        side = bestOff >= 0 and 1 or -1, off = bestOff, ci = best,
+        src  = chosen.n .. ((chosen.b and base and base.src == "pred") and "/pred" or ""),
+        st   = rec.state,
+    }
+    d.n = chosen.k
+    d.cl = cands; d.ax = ax
+    if rsCfg.ai then
+        AI.logit(r, rec.state, chosen, bestOff, ax)   -- заново заполняет AI.F для выбранного
+        d.ab = AI.bin(rec.state, bestOff, ax.dbi)
+        d.af = { AI.F[1], AI.F[2], AI.F[3], AI.F[4], AI.F[5], AI.F[6] }
+    end
+    if rsCfg.fixPitch and rec.ph and #rec.ph >= CAND_W.pfn and type(rec.pitch_now) == "number" then
+        local n, sum = {0,0,0}, {0,0,0}
+        for _, p in ipairs(rec.ph) do
+            local b = pbucket(p, CAND_W.pb); n[b] = n[b] + 1; sum[b] = sum[b] + p
+        end
+        local mj = 1
+        if n[2] > n[mj] then mj = 2 end
+        if n[3] > n[mj] then mj = 3 end
+        if pbucket(rec.pitch_now, CAND_W.pb) ~= mj and n[mj] >= #rec.ph * CAND_W.pfs then
+            d.pf = true; d.pv = math.floor(sum[mj] / n[mj] + 0.5)
+        end
+    end
+    d.safe = rsCfg.safeFd and rec.fd_until ~= nil and now < rec.fd_until or false
+    return d
+end
+
+local function rs_decide(r, now)
+    local rec = r.rec
+    local base = nil
+    if rec.side ~= 0 then
+        local _, next_in, next_side = intel_pattern(rec, now)
+        local lead = rsCfg.lead < 0 and rs_ping_ticks() or rsCfg.lead
+        local side, src = rec.side, "read"
+        if next_in ~= nil and next_in <= lead then side, src = next_side, "pred" end
+        local raw = math.max(math.abs(rec.des_now), rec.ema_des)
+        local mag = math.min(raw, rsCfg.maxOffset)
+        base = { side = side, off = math.floor(side * mag + 0.5), src = src, st = rec.state, raw = raw }
+    end
+    if rsCfg.candidates then return rs_pick_candidate(r, base, now) end
+    if not base then return nil end
+    local stt = r.st[rec.state]
+    if stt and stt.inv then base.side, base.off = -base.side, -base.off; base.src = base.src .. "+inv" end
+    if base.raw < CAND_W.raw0 then return nil end
+    return base
+end
+
+local function rx2_sample(r, e)
+    local okh, h = pcall(entity.get_player_hitbox_position, e, "head")
+    local okp, p = pcall(entity.get_player_hitbox_position, e, "pelvis")
+    if not (okh and okp) or not h or not p or type(h.X) ~= "number" or type(p.X) ~= "number" then return end
+    local dx, dy, dz = h.X - p.X, h.Y - p.Y, h.Z - p.Z
+    if dy < 0.3 then return end
+    local lean = math.deg(math.atan2(math.sqrt(dx*dx + dz*dz), dy))
+    local x = r.x
+    x.i = (x.i % 24) + 1; x.ring[x.i] = lean
+    x.hi_ = (x.hi_ % 64) + 1; x.hist[x.hi_] = lean; x.ns = x.ns + 1
+    if x.ns % 16 == 0 and #x.hist >= 16 then
+        local c = {}
+        for i = 1, #x.hist do c[i] = x.hist[i] end
+        table.sort(c); x.base = c[math.max(1, math.floor(#c * 0.2))]
+    end
+    if x.base and #x.ring >= 12 then
+        local thr, n = rsCfg.leanThr, 0
+        for i = 1, #x.ring do if x.ring[i] - x.base >= thr then n = n + 1 end end
+        x.rolled = n >= (#x.ring * 0.4)
+    end
+end
+
+local function rx2_decide(r, e)
+    local x = r.x
+    if not x then
+        x = { ring = {}, i = 0, hist = {}, hi_ = 0, ns = 0, off = math.random(0,3), pi = 0, pm = 0 }
+        r.x = x
+    end
+    if (rs_tick_num + x.off) % 4 == 0 then pcall(rx2_sample, r, e) end
+    local m = rsCfg.rollMode
+    local out = { rolled = x.rolled == true }
+    if m ~= "Off" and x.rolled then
+        out.safe = (m == "Safe point" or m == "Both")
+        out.baim = (m == "Body aim"   or m == "Both")
+    end
+        if rsCfg.pBrute then
+        x.porder = x.porder or { "Down", "Up", "Zero" }
+        if x.pm >= rsCfg.pMisses then
+            x.pi = ((x.pm - rsCfg.pMisses) % #x.porder) + 1
+            out.pv = x.porder[x.pi]
+        end
+    end
+    return out
+end
+
+local function pset_cached(r, e, k, v)
+    local c = r.pc
+    if not c then c = { v = {}, t = {} }; r.pc = c end
+    if c.v[k] == v and (rs_tick_num - (c.t[k] or -999)) < 128 then return end
+    c.v[k], c.t[k] = v, rs_tick_num
+    pcall(plist.set, e, k, v)
+end
+
+local function rs_apply_yaw(r, e, d, xd)
+    if d then
+        pset_cached(r, e, "Force body yaw", true)
+        pset_cached(r, e, "Override yaw offset", d.off)
+        r.yw = true
+    elseif r.yw then pset_cached(r, e, "Force body yaw", false); r.yw = false end
+
+    local pv = (xd and xd.pv) or ((d and d.pf) and d.pv) or nil
+    if pv ~= nil then
+        pset_cached(r, e, "Force pitch", true)
+        pset_cached(r, e, "Force pitch value", pv)
+        r.pf = true
+    elseif r.pf then pset_cached(r, e, "Force pitch", false); r.pf = false end
+
+    if (d and d.safe) or (xd and xd.safe) then
+        pset_cached(r, e, "Override safe point", "Force"); r.sf = true
+    elseif r.sf then pset_cached(r, e, "Override safe point", "-"); r.sf = false end
+
+    if (xd and xd.baim) or r.rgb then
+        pset_cached(r, e, "Override prefer body aim", "Force")
+        r.ba = true
+    elseif r.ba then
+        pset_cached(r, e, "Override prefer body aim", "-")
+        r.ba = false
+    end
+end
+
+local function rs_apply_hitbox(r, e, probe)
+    if UI.rPreferVis:get() and probe and probe.priority then
+        local pr = probe.priority
+        if r.rgb then
+            pr = { "chest", "pelvis" }
+            for _, hb in ipairs(probe.priority) do
+                if hb ~= "chest" and hb ~= "pelvis" then pr[#pr + 1] = hb end
+            end
+        end
+        local key = pr[1] .. "#" .. #pr .. (r.rgb and "R" or "")
+        if r.wbKey ~= key then
+            r.wbKey = key
+            local copy = {}
+            for i = 1, #pr do copy[i] = pr[i] end
+            r.wbPrio = copy
+            r.wbApplied = true
+            pset_cached(r, e, "Override hitboxes", r.wbPrio)
+        end
+        r.wbHb = probe.bestHb
+    elseif r.wbApplied then
+        pset_cached(r, e, "Override hitboxes", ALL_HITBOXES)
+        r.wbApplied, r.wbHb, r.wbPrio, r.wbKey = false, nil, nil, nil
+    end
+end
+
+local function rs_find(target)
+    if target == nil then return nil end
+    local okn, name = pcall(entity.get_player_name, target)
+    if okn and type(name) == "string" and rs[name] then return rs[name] end
+    for _, r in pairs(rs) do
+        if r.ent == target then return r end
+        local ok, slot = pcall(entity.get_player_slot, r.ent)
+        if ok and slot ~= nil and slot == target then return r end
+    end
+    return nil
+end
+
+local function syncRsCfg()
+    rsCfg.ai = AI.ui == nil or AI.ui:get() ~= false
+    rsCfg.engine    = UI.rsEngine:get() or "Adaptive"
+    rsCfg.mode      = UI.rsMode:get() or "Active"
+    rsCfg.takeover  = UI.rsTakeover:get() or 1
+    rsCfg.lead      = UI.rsLead:get() or -1
+    rsCfg.maxOffset = UI.rsMaxOff:get() or 58
+    rsCfg.candidates= UI.rsCands:get() ~= false
+    rsCfg.fixPitch  = UI.rsFixPitch:get() ~= false
+    rsCfg.safeFd    = UI.rsSafeFd:get() ~= false
+    rsCfg.rollMode  = UI.rsRollMode:get() or "Off"
+    rsCfg.leanThr   = UI.rsLeanThr:get() or 12
+    rsCfg.pBrute    = UI.rsPBrute:get() == true
+    rsCfg.pMisses   = UI.rsPMisses:get() or 2
+    if rsCfg.stockHybrid == nil then rsCfg.stockHybrid = true end
+    if rsCfg.persistMemory == nil then rsCfg.persistMemory = true end
+    rsCfg.backtrack = UI.btEnabled:get() ~= false
+    btCfg.enabled   = rsCfg.backtrack
+    btCfg.windowMs  = UI.btWindow:get() or 200
+end
+
+-- ============================================================
+-- SPLIT TICK FUNCTIONS (Register Limit Fix)
+-- ============================================================
+local function tick_resolver(now, t, targetProbe)
+    if UI.rEnabled:get() and rsCfg.engine == "Adaptive" then
+        local oke, enemies = pcall(entity.get_enemies)
+        if oke and type(enemies) == "table" then
+            local take = rsCfg.ai and 0 or rsCfg.takeover
+            local enemyCount = #enemies
+            local throttleMul = (enemyCount <= 4) and 0 or 1
+            local intelThrottle = (isVSlow() and 32 or (isSlow() and 16 or 8))
+            if throttleMul == 0 then intelThrottle = 1 end
+            local applyThrottle = (isVSlow() and 4  or (isSlow() and 2  or 1))
+            if throttleMul == 0 then applyThrottle = 1 end
+
+            for _, e in ipairs(enemies) do
+                if entity.is_alive(e) then
+                    local okn, name = pcall(entity.get_player_name, e)
+                    local key = (okn and type(name) == "string" and name ~= "") and name or tostring(e)
+                    local r = rs[key]
+                    if not r then
+                        r = { rec = new_rec(key), st = {}, bmiss = 0, omiss = 0, own = false, applied = false }
+                        rs[key] = r
+                    end
+                    if r.ent ~= e then
+                        if r.applied then pcall(plist.reset, r.ent) end
+                        r.ent, r.applied, r.pc, r.yw, r.pf, r.sf, r.ba = e, false, nil, false, false, false, false
+                        r.wbApplied, r.wbHb, r.wbPrio, r.wbKey = false, nil, nil, nil
+                    end
+
+                    local isTarget = (t and t.player == e)
+                    if isTarget then r.dist = getDistance(e) end
+                    r.rgb = (r.dist or 0) > AI.far
+                    local skipThis = (not isTarget) and isRampUp() and (perf.loadTick < LOAD_RAMP_TICKS)
+
+                    if not skipThis then
+                        if isTarget or (rs_tick_num % intelThrottle == 0) then
+                            pcall(intel_update, r.rec, e, rs_tick_num)
+                            r.d = rs_decide(r, rs_tick_num)
+                            if rsCfg.mode == "Active" then
+                                if not r.own and (take == 0 or r.bmiss >= take) then r.own = true end
+                            else r.own = false end
+                        end
+
+                        local xd = nil
+                        if isTarget and (rs_tick_num % applyThrottle == 0) then
+                            local okx, res_xd = pcall(rx2_decide, r, e)
+                            if okx then xd = res_xd end
+                        end
+
+                        local xon = xd ~= nil and (xd.safe or xd.baim or xd.pv ~= nil)
+
+                        local probe = nil
+                        local shotViable = false
+                        if UI.rPreferVis:get() and isTarget and targetProbe then
+                            probe = targetProbe
+                            shotViable = probe.anyVisible or probe.torsoVisible
+                                or (UI.rWallbang:get() and probe.wallbang
+                                    and probe.wallbang.dmg >= (UI.rWallbangDmg:get() or 10))
+                        end
+
+                        if rsCfg.mode == "Active" and ((r.own and r.d) or xon or shotViable) then
+                            if isTarget or (rs_tick_num % (applyThrottle * 2) == 0) then
+                                pcall(rs_apply_yaw, r, e, (r.own and r.d) or nil, xd)
+                                if probe then pcall(rs_apply_hitbox, r, e, probe) end
+                                r.applied = true; rs_was_active = true
+                            end
+                        elseif r.applied and isTarget then
+                            pcall(plist.reset, e)
+                            r.applied, r.pf, r.sf, r.ba, r.yw, r.pc = false, false, false, false, false, nil
+                            r.wbApplied, r.wbHb, r.wbPrio, r.wbKey = false, nil, nil, nil
+                        end
+                    end
+                end
+            end
+        end
+    elseif rs_was_active then
+        pcall(plist.reset_all)
+        for _, r in pairs(rs) do
+            r.applied, r.own, r.pc, r.yw, r.pf, r.sf, r.ba = false, false, nil, false, false, false, false
+            r.wbApplied, r.wbHb, r.wbPrio, r.wbKey = false, nil, nil, nil
+        end
+        rs_was_active = false
+    end
+
+    if UI.rEnabled:get() and t and t.player and rsCfg.engine == "Classic" then
+        if t.slot then applyResolver(t.player, t.slot, now, targetProbe) end
+    elseif next(RES) and rsCfg.engine == "Classic" then
+        RES = {}; lastPrioritySig = ""
+        pcall(plist.reset_all)
+    end
+
+    decayMisses(now)
+end
+
+local function tick_aa(now, side, manualMode)
+    local lagLimit = UI.aaFakeLag:get() or 0
+    local lagVar = UI.aaLagVar:get() or 0
+    if UI.exLagPeek:get() then
+        lagLimit = UI.exLagTicks:get() or 14; lagVar = 0
+    end
+
+    if UI.aaEnabled:get() and lagLimit > 0 then
+        aaCall("fakeLag", aa.override_fake_lag, true)
+        aaCall("fakeLagLimit", aa.override_fake_lag_limit, lagLimit)
+        aaCall("fakeLagVar", aa.override_fake_lag_variability, lagVar)
+    else
+        aaCall("fakeLag", aa.override_fake_lag, false)
+    end
+
+    local flushDown = false
+    if UI.kbFlush and type(UI.kbFlush.get) == "function" then
+        local v = UI.kbFlush:get()
+        if type(v) == "boolean" then flushDown = v
+        elseif type(v) == "number" then flushDown = v ~= 0
+        elseif type(v) == "string" then flushDown = input.is_key_down(v) end
+    end
+    if flushDown and not lastFlushDown then pcall(aa.unchoke) end
+    lastFlushDown = flushDown
+
+    local wantFake = UI.aaEnabled:get() and UI.aaShowFake:get()
+    if wantFake ~= fakeBodyApplied then
+        aaCall("showFake", aa.override_show_fake, wantFake)
+        fakeBodyApplied = wantFake
+    end
+
+    if rs_tick_num % 16 == 0 then updateClantag() end
+
+    if not UI.aaEnabled:get() then
+        if aaActive then
+            pcall(aa.reset); aaClearCache(); aaActive = false; aaDirty = true
+        end
+        return
+    end
+
+    if UI.ffEnabled:get() then
+        if UI.aaPitch:get() ~= "Free" then aaCall("pitch", aa.override_pitch, UI.aaPitch:get())
+        else aaCall("pitch", aa.override_pitch, nil) end
+        aaCall("yawMod", aa.override_yaw_modifier, "Disabled")
+        applyFakeFlick(now, side)
+        ffWasEnabled = true
+    else
+        if ffWasEnabled then
+            aaCall("yawOffset", aa.override_yaw_offset, 0)
+            aaCall("desync", aa.override_desync, 0, 0)
+            aaCall("yawMod", aa.override_yaw_modifier, "Disabled")
+            ffWasEnabled = false; aaDirty = true
+        end
+        if UI.exMaxDesync:get() then
+            aaCall("desyncMax", aa.override_desync, -86 * side, 86 * side)
+        end
+        local g = UI.aaYawFollow:get() and (UI.aaYawFollowGain:get() or 20) / 100 or 0
+        aaState.follow = clamp(-aaMotion.yawVel * g, -35, 35)
+        local s = aaState
+        local a, b, c, d, e, f = UI.aaPitch:get(), UI.aaMod:get(), UI.aaDesync:get(), UI.aaInv:get(), UI.exMaxDesync:get(), UI.aaRandomPitch:get()
+        if a ~= s.a or b ~= s.b or c ~= s.c or d ~= s.d or e ~= s.e or f ~= s.f then
+            s.a, s.b, s.c, s.d, s.e, s.f = a, b, c, d, e, f; aaDirty = true
+        end
+        if aaDirty then
+            if UI.aaRandomPitch:get() then
+                aaCall("pitch", aa.override_pitch, floor(now * 20) % 2 == 0 and "Up" or "Down")
+            elseif UI.aaPitch:get() ~= "Free" then
+                aaCall("pitch", aa.override_pitch, UI.aaPitch:get())
+            else
+                aaCall("pitch", aa.override_pitch, nil)
+            end
+
+            local d = UI.aaDesync:get()
+            aaCall("bodyYaw", aa.override_body_yaw, true)
+            aaCall("inverter", aa.override_inverter, side < 0)
+            if not UI.exMaxDesync:get() then
+                aaCall("desyncLimits", aa.override_desync_limits, d, d)
+            end
+            local m, st = UI.aaMod:get(), aaState
+            if m == "Jitter" then
+                pcall(aa.override_yaw_modifier, function(tk) return sin(tk * 0.8) * 35 + st.follow end)
+            elseif m == "Fast Jitter" then
+                pcall(aa.override_yaw_modifier, function(tk) return sin(tk * 1.5) * 60 + st.follow end)
+            elseif m == "Spin" then
+                pcall(aa.override_yaw_modifier, function(tk) return (tk * 4) % 360 - 180 + st.follow end)
+            elseif m == "Follow" then
+                pcall(aa.override_yaw_modifier, function() return st.follow end)
+            else
+                pcall(aa.override_yaw_modifier, "Disabled")
+            end
+            aaDirty = false
+        end
+
+        if UI.aaRandomPitch:get() then
+            aaCall("pitch", aa.override_pitch, floor(now * 20) % 2 == 0 and "Up" or "Down")
+        end
+        if now < aaState.bruteBoostUntil then
+            aaCall("yawOffset", aa.override_yaw_offset, aaState.desyncSide * (UI.aaBruteKick:get() or 15))
+        end
+        aaCall("inverter", aa.override_inverter, side < 0)
+    end
+
+    if UI.aaFakePitch:get() then
+        aaCall("fakePitch", aa.override_fake_pitch, floor(now * 8) % 2 == 0 and "Down" or "Up")
+    end
+    aaActive = true
+
+    if rs_tick_num % 4 == 0 then
+        local root = getLocalRootPos()
+        local enemyHead = root and getNearestEnemyPos(root)
+        if enemyHead then
+            local okI, info = pcall(aa.get_info)
+            if okI and type(info) == "table" and typeof(info.server_head_pos) == "Vector3" then
+                local okTr, frac = pcall(trace.line, info.server_head_pos, enemyHead)
+                local exposed = okTr and type(frac) == "number" and frac >= 0.99
+                if exposed and not wasExposed then
+                    pcall(aa.force_teleport)
+                    local okC, charged = pcall(rage.is_double_tap_charged)
+                    if okC and charged then pcall(rage.shift_ticks) end
+                    peekUntil = now + 0.2
+                end
+                wasExposed = exposed
+            end
+        end
+    end
+    if now < peekUntil and not manualMode then
+        aaCall("pitch", aa.override_pitch, "Up")
+        aaCall("yawOffset", aa.override_yaw_offset, 140 * aaState.desyncSide)
+    elseif peekUntil > 0 then
+        peekUntil = 0
+        aaCall("yawOffset", aa.override_yaw_offset, 0)
+        aaDirty = true
+    end
+end
+-- ============================================================
+-- AI PEEK MODULE (FINAL WORKING VERSION)
+-- ============================================================
+local PK = {
+    active = false, phase = "scan",
+    vHome = nil, vGoal = nil, vTarget = nil, vStrong = false,
+    lastKey = false, rescanAt = 0, visUntil = 0,
+    t0 = 0, exposedAt = nil, hp0 = 100, footOff = 2.5, eyeOff = Vector3.new(0, 1.5, 0),
+    label = nil, nameT = 0, vName = nil, aimEnt = nil, enemies = {}
+}
+
+function PK.finish(hum, silent)
+    PK.active = false
+    PK.phase = "scan"
+    if hum then 
+        pcall(hum.Move, hum, Vector3.new(0, 0, 0), false) 
+    end
+    if not silent then 
+        PK.vGoal = nil 
+    end
+end
+
+local function pk_keydown()
+    if not UI.pkEnabled:get() then return false end
+    local ok, val = pcall(UI.pkKey.get, UI.pkKey)
+    if not ok then return false end
+    
+    -- Обработка как Toggle (boolean), так и Key (string)
+    if type(val) == "boolean" then return val end
+    if type(val) == "string" and val ~= "" then 
+        if val == "Always" then return true end
+        return input.is_key_down(val) 
+    end
+    return false
+end
+
+local function pk_humanoid()
+    local ok, lp = pcall(entity.get_local_player)
+    if not ok or not lp or not lp.Character then return nil end
+    local hum = lp.Character:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return nil end
+    return hum
+end
+
+local function pk_eval(P, enemies)
+    local eye = P + PK.eyeOff
+    local best, seen, bestWb, bestFrac, hidden = 0, 0, false, 0, true
+    local dmgE, fracE = nil, nil
+    for _, e in ipairs(enemies) do
+        if pcall(entity.is_alive, e) then
+            local okH, hp = pcall(entity.get_player_hitbox_position, e, "head")
+            if okH and typeof(hp) == "Vector3" then
+                -- Видим ли мы врага
+                local okT, fr = pcall(trace.line, eye, hp)
+                if okT and type(fr) == "number" then
+                    if fr > bestFrac then bestFrac, fracE = fr, e end
+                    if fr >= 0.99 then seen = seen + 1 end
+                end
+                
+                -- Видит ли враг нас из этой точки
+                local okE, eEye = pcall(client.eye_position, e)
+                if not okE or not eEye then 
+                    local okHp, eHp = pcall(entity.get_player_hitbox_position, e, "head")
+                    if okHp then eEye = eHp end 
+                end
+                if eEye then
+                    local okT2, fr2 = pcall(trace.line, eEye, eye)
+                    if okT2 and type(fr2) == "number" and fr2 >= 0.99 then
+                        hidden = false 
+                    end
+                end
+
+                local okD, dmg, isWb = pcall(rage.get_damage, eye, e, "head")
+                if okD and type(dmg) == "number" and dmg > best then 
+                    best, bestWb, dmgE = dmg, isWb == true, e 
+                end
+            end
+        end
+    end
+    return best, seen, bestWb, bestFrac, dmgE or fracE, hidden
+end
+
+function PK.plan(root)
+    local ok, list = pcall(entity.get_enemies)
+    if not ok or type(list) ~= "table" then return nil end
+    local enemies = {}
+    for _, e in ipairs(list) do
+        if pcall(entity.is_alive, e) then enemies[#enemies + 1] = e end
+    end
+    if #enemies == 0 then return nil end
+
+    local okT, tg = pcall(rage.get_target)
+    local priority = (okT and type(tg) == "table" and tg.player) or nil
+    if priority then
+        local stillAlive = false
+        for _, e in ipairs(enemies) do if e == priority then stillAlive = true; break end end
+        if not stillAlive then priority = nil end
+    end
+    PK.enemies = priority and { priority } or enemies
+
+    local foe = nil
+    if priority then
+        local okH, hp = pcall(entity.get_player_hitbox_position, priority, "head")
+        if okH and typeof(hp) == "Vector3" then foe = hp end
+    end
+    foe = foe or getNearestEnemyPos(root)
+    if not foe then return nil end
+
+    local fwd = Vector3.new(foe.X - root.X, 0, foe.Z - root.Z).Unit
+    local right = fwd:Cross(Vector3.new(0, 1, 0))
+    local maxD = UI.pkDist:get() or 10
+    local minDmg = UI.pkMinDmg:get() or 40
+    local up = Vector3.new(0, 1, 0)
+    
+    local best, bestScore = nil, -math.huge
+    for _, sd in ipairs({ "L", "R" }) do
+        local vec = (sd == "L") and (right * -1) or right
+        for i = 0, math.floor(maxD / 0.5) do 
+            local dist = i * 0.5
+            local P = root + vec * dist
+            
+            local okH, frH = pcall(trace.line, root + up, P + up)
+            local okK, frK = pcall(trace.line, root - up, P - up)
+            if dist > 0 and not (okH and okK and frH >= 0.99 and frK >= 0.99) then break end
+            
+            local dmg, seen, wb, frac, who, hidden = pk_eval(P, PK.enemies)
+            
+            local isLethal = dmg >= 90
+            local timing_ok = false
+            if who then
+                local pitch, yaw = entity.get_player_angles_deg(who)
+                local e_pos = entity.get_player_position(who)
+                if yaw and e_pos then
+                    local dir = root - e_pos
+                    local my_yaw = math.deg(math.atan2(-dir.X, -dir.Z))
+                    if math.abs(wrap180(my_yaw - yaw)) > 60 then timing_ok = true end
+                end
+            end
+            
+            -- Условие "Убить и не умереть" (Скрытая точка / Тайминг / Летальный урон)
+            local score = -math.huge
+            if isLethal and (hidden or timing_ok or dist < 3) then
+                score = 1000 + dmg - dist * 2
+            elseif dmg > 0 and hidden then
+                score = 500 + dmg - dist * 2 
+            end
+            
+            if score > bestScore then
+                bestScore = score
+                best = { side = sd, pos = P, dmg = dmg, wb = wb, strong = dmg >= minDmg, who = who }
+            end
+        end
+    end
+    
+    if best and bestScore > 0 then return best.side, best.pos, best.dmg, best.wb, best.strong, best.who end
+    return nil
+end
+
+function PK.begin(now)
+    local root = getLocalRootPos()
+    if not root then return end
+    
+    local side, goal, pdmg, pwb, strong, who = PK.plan(root)
+    PK.vHome = root 
+    PK.vGoal = goal
+    PK.vStrong = strong
+    PK.vTarget = who
+    PK.aimEnt = who
+    PK.visUntil = now + 2
+
+    if goal then
+        PK.active = true
+        PK.phase = "out"
+        PK.t0 = now
+        PK.exposedAt = nil
+        PK.hp0 = 100
+        local okLp, lp = pcall(entity.get_local_player)
+        if okLp and lp and lp.Character then
+            local hum = lp.Character:FindFirstChildOfClass("Humanoid")
+            if hum then PK.hp0 = hum.Health end
+        end
+    end
+end
+
+function PK.tick(now)
+    local on = pk_keydown()
+    
+    if not on then
+        if PK.active then PK.finish(nil, false) end
+        if not PK.active and now > (PK.visUntil or 0) then PK.vHome, PK.vGoal = nil, nil end
+        PK.lastKey = on
+        return
+    end
+
+    local hum = pk_humanoid()
+
+    if not PK.lastKey then
+        PK.begin(now) 
+    elseif not PK.active and now >= (PK.rescanAt or 0) then
+        PK.begin(now) 
+    end
+    PK.lastKey = on
+
+    if not hum then
+        if PK.active then PK.finish(nil, true) end
+        return
+    end
+    if not PK.active then return end
+    
+    local root = getLocalRootPos()
+    if not root then return end
+
+    if PK.phase == "out" then
+        local d = (PK.vGoal - root).Magnitude
+        if d > 0.5 then
+            pcall(hum.MoveTo, hum, PK.vGoal)
+        end
+        
+        local timeout = (now - PK.t0) > (UI.pkMaxMs:get() or 600) / 1000
+        
+        if not PK.exposedAt then
+            local dmg = pk_eval(root, PK.enemies)
+            if dmg >= (UI.pkMinDmg:get() or 40) or d < 0.5 then
+                PK.exposedAt = now
+                pcall(aa.unchoke) 
+            end
+        end
+        
+        local hurt = (PK.hp0 - hum.Health) >= (UI.pkAbortHp:get() or 30)
+        if hurt or timeout or (PK.exposedAt and now - PK.exposedAt > 0.2) then
+            PK.phase = "back"
+        end
+    else
+        local d = (PK.vHome - root).Magnitude
+        if d > 0.5 then
+            pcall(hum.MoveTo, hum, PK.vHome)
+        else
+            PK.finish(hum) 
+        end
+    end
+end
+
+function PK.draw()
+    local home = PK.vHome
+    if not home then
+        if PK.label then PK.label.Visible = false end
+        return
+    end
+    
+    local now = clock()
+    local fo = PK.footOff or 2.5
+    local foot = Vector3.new(0, fo - 0.1, 0)
+    local yellow = Color3.fromRGB(255, 220, 60)
+    local scanR = UI.pkDist:get() or 10
+
+    if now - (PK.nameT or 0) > 0.25 then
+        PK.nameT = now
+        local okT, tg = pcall(rage.get_target)
+        local who = (okT and type(tg) == "table" and tg.player) or PK.vTarget
+        PK.aimEnt, PK.vName = who, nil
+        if who then
+            local okN, nm = pcall(entity.get_player_name, who)
+            if okN and type(nm) == "string" and nm ~= "" then PK.vName = nm end
+        end
+    end
+    
+    pcall(render3d.ring, home - foot, scanR, 0.08, yellow, 0.05, true)
+    pcall(render3d.ring, home - foot, 1.6, 0.08, yellow, 0.1, true)
+
+    if not PK.label then
+        local t = Drawing.new("Text")
+        t.Size, t.Font, t.Outline = 13, 0, true
+        t.Color = color(255, 220, 60)
+        PK.label = t
+    end
+    
+    local okW, sx, sy, on = pcall(render.world_to_screen, home - foot + Vector3.new(1.8, 0, 0))
+    if okW and on then
+        PK.label.Position = vector(sx, sy - 7)
+        local state = PK.active and (PK.phase == "back" and "BACK" or "OUT") or "SCAN"
+        PK.label.Text = string.format("AI PEEK [%s]%s", state, PK.vName and (" - " .. PK.vName) or "")
+        PK.label.Visible = true
+    else
+        PK.label.Visible = false
+    end
+
+    if PK.active and PK.vGoal then
+        local goal = PK.vGoal
+        local col = PK.vStrong and Color3.fromRGB(0, 255, 100) or Color3.fromRGB(255, 90, 90)
+        local h = 5.0 
+        local base = goal - foot
+        local center = base + Vector3.new(0, h / 2, 0)
+        local cf = CFrame.new(center)
+        
+        local aim = nil
+        if PK.aimEnt then
+            local okA, hp = pcall(entity.get_player_hitbox_position, PK.aimEnt, "head")
+            if okA and typeof(hp) == "Vector3" then aim = hp end
+        end
+
+        if aim then
+            local d = Vector3.new(aim.X - goal.X, 0, aim.Z - goal.Z)
+            if d.Magnitude > 0.1 then
+                local okC, c = pcall(CFrame.new, center, center + d.Unit)
+                if okC and c then cf = c end
+            end
+        end
+
+        local size = Vector3.new(2.2, h, 2.2)
+        pcall(render3d.wire_box, cf, size, col, 0.0, true)
+        pcall(render3d.box, cf, size, col, 0.92, true)
+        pcall(render3d.ring, base, 1.1, 0.08, col, 0.1, true)
+
+        if aim then
+            local predAim = aim
+            local okV, vel = pcall(entity.get_player_velocity, PK.aimEnt)
+            if okV and typeof(vel) == "Vector3" then
+                predAim = aim + vel * 0.5
+            end
+            local boxHead = base + Vector3.new(0, h, 0)
+            pcall(render3d.line, boxHead, predAim, col, 2, 0.0, true)
+        end
+    end
+end
+-- ============================================================
+-- MAIN TICK
+-- ============================================================
+events.on_tick(function()
+    markTickStart()
+    perf.loadTick = perf.loadTick + 1
+    rs_tick_num = rs_tick_num + 1
+    syncRsCfg()
+
+    local now = clock()
+    local okLp, lp = pcall(entity.get_local_player)
+    if not okLp or not lp then markTickEnd(); return end
+    local okAlive, alive = pcall(entity.is_alive, lp)
+    if not okAlive or not alive then markTickEnd(); return end
+
+    if perf.loadTick <= 2 then markTickEnd(); return end
+
+    if isWarmup() then
+        local side = UI.aaInv:get() and -1 or 1
+        aaCall("bodyYaw", aa.override_body_yaw, true)
+        aaCall("inverter", aa.override_inverter, side < 0)
+        aaCall("desyncLimits", aa.override_desync_limits, UI.aaDesync:get(), UI.aaDesync:get())
+        if UI.aaEnabled:get() and (UI.aaFakeLag:get() or 0) > 0 then
+            aaCall("fakeLag", aa.override_fake_lag, true)
+            aaCall("fakeLagLimit", aa.override_fake_lag_limit, UI.aaFakeLag:get())
+            aaCall("fakeLagVar", aa.override_fake_lag_variability, UI.aaLagVar:get() or 50)
+        end
+        markTickEnd(); return
+    end
+
+    local okT, t = pcall(rage.get_target)
+    t = okT and t or nil
+
+    local targetProbe = nil
+    if t and t.player and UI.rPreferVis:get() and not isVSlow() then
+        targetProbe = getHbProbe(t.player, isSlow() and 0.3 or 0.15)
+    end
+
+    if now - hbCacheCleanAt > 2.0 then
+        hbCacheCleanAt = now
+        for enemy, c in pairs(hbCache) do
+            if now - c.t > 2.0 then hbCache[enemy] = nil end
+        end
+    end
+
+    if btCfg.enabled then btCleanup(now) end
+
+    -- resolver and combat hooks
+    tick_resolver(now, t, targetProbe)
+
+    if not isSlow() or (rs_tick_num % 4 == 0) then
+        updateNoSpread(t, now, targetProbe)
+    end
+    if not isSlow() or (rs_tick_num % 4 == 0) then
+        if not PK.active then updateAutoStop(t) end
+    end
+
+    -- manual AA
+    if rs_tick_num % 4 == 0 then aaState.tp = aaState.typing() end
+    pollToggle("X", "left",  UI.cmbManualLeftMode and UI.cmbManualLeftMode:get() or "Hold")
+    pollToggle("C", "right", UI.cmbManualRightMode and UI.cmbManualRightMode:get() or "Hold")
+    pollToggle("Z", "back",  UI.cmbManualBackMode and UI.cmbManualBackMode:get() or "Hold")
+
+    local manualMode = getManualNow()
+    local manualKeyNow = manualMode or "nil"
+    if aaCache.manualVal ~= manualKeyNow then
+        aaCache.manualVal = manualKeyNow
+        pcall(aa.set_manual, manualMode)
+    end
+
+    if rs_tick_num % 3 == 0 then updateMotion(now) end
+    local side = updateAASideEnhanced(now, manualMode)    local okPk, ePk = pcall(PK.tick, now)
+    if not okPk then print("[PEEK] tick error: " .. tostring(ePk)) end
+    -- AA logic
+    tick_aa(now, side, manualMode)
+
+    markTickEnd()
+end)
+
+print("[v28.6] tick handler registered")
+
+-- ============================================================
+-- EVENTS
+-- ============================================================
+client.set_event_callback("aim_fire", function(e)
+    PK.shot = true
+    if UI.exLagPeek:get() and UI.exAutoFlush:get() then pcall(aa.unchoke) end
+    local okC, charged = pcall(rage.is_double_tap_charged)
+    if okC and charged then pcall(rage.shift_ticks, 14, true) end
+
+    local r = rs_find(e and e.target)
+    local okn, name = pcall(entity.get_player_name, e and e.target)
+    local ry = e and tonumber(e.resolved_yaw)
+    if ry and math.abs(ry) <= 6.3 then ry = math.deg(ry) end
+    local dd = r and r.dist or 0
+    print(string.format("[AI] FIRE r=%s d=%s src=%s yw=%s af=%s eng=%s mode=%s",
+        tostring(r ~= nil), tostring(r and r.d ~= nil), tostring(r and r.d and r.d.src),
+        tostring(r and r.yw), tostring(r and r.d and r.d.af ~= nil),
+        tostring(rsCfg.engine), tostring(rsCfg.mode)))
+    rs_shots[#rs_shots + 1] = {
+        id = e and e.id, name = okn and name or nil,
+        t = globals.realtime(), r = r,
+        d = r and r.d, own = (r and r.yw) == true,
+        ry = ry, yaw = r and r.rec.yaw_now, st = r and r.rec.state or "Stand",
+        dbi = dd > 800 and 2 or (dd > AI.far and 1 or 0),
+    }
+    if #rs_shots > 32 then table.remove(rs_shots, 1) end
+    PK.tick(clock())
+end)
+
+local function nowT()
+    local ok, t = pcall(globals.realtime)
+    if ok and type(t) == "number" then return t end
+    return os.clock()
+end
+
+client.set_event_callback("aim_hit", function(e)
+    PK.onHit()
+    local slot = e and e.target
+    if slot and RES[slot] then
+        local s = RES[slot]
+        s.hits = s.hits + 1
+        s.misses, s.consecutiveMisses, s.angleIndex = 0, 0, 1
+        s.lastApplied, s.lastMissAngle, s.stableLbyCount = nil, nil, 0
+    end
+
+    local now_ = globals.realtime()
+    while rs_shots[1] and (now_ - rs_shots[1].t) > 3 do table.remove(rs_shots, 1) end
+    local okn, name = pcall(entity.get_player_name, e and e.target)
+    local pick = nil
+    for i, p in ipairs(rs_shots) do
+        if e and e.id ~= nil and p.id == e.id then pick = i; break end
+    end
+    if not pick then
+        for i, p in ipairs(rs_shots) do
+            if okn and p.name == name then pick = i; break end
+        end
+    end
+    if not pick and rs_shots[1] then pick = 1 end
+    if pick then
+        local s = table.remove(rs_shots, pick)
+        print(string.format("[AI] HIT  ai=%s src=%s off=%s ry-yaw=%.1f", tostring(s.own and s.d ~= nil), s.d and s.d.src or "-", s.d and s.d.off or "-", (s.ry and s.yaw) and wrap180(s.ry - s.yaw) or 0))
+        if s.r then
+            if s.r.x then s.r.x.pm = 0 end
+            if not s.r.own then s.r.bmiss = 0 end
+            if not s.own and s.ry and s.yaw and rsCfg.ai then
+                local off = wrap180(s.yaw - s.ry)
+                if AI.dbg < 6 then
+                    AI.dbg = AI.dbg + 1
+                    print(string.format("[AI] stock hit: ry=%.1f yaw=%.1f off=%.1f", s.ry, s.yaw, off))
+                end
+                if math.abs(off) > 5 and math.abs(off) <= CAND_W.omax then
+                    pcall(memPut, s.r.rec.name, s.st, math.floor(off + 0.5), nil)
+                    s.r.aib = s.r.aib or {}
+                    local k = AI.bin(s.st, off, s.dbi)
+                    s.r.aib[k] = clamp((s.r.aib[k] or 0) + 1.2, -4, 4)
+                    s.r.ain = (s.r.ain or 0) + 1
+                    s.r.omiss = 0
+                    AI.dirty = true
+                end
+            end
+            if s.own and s.d then
+                s.r.omiss = 0
+                if rsCfg.ai and s.d.af then AI.learn(s.r, s.d, 1) end
+                if rsCfg.ai then AI.learnAll(s.r, s.d, s.d.st, s.d.off, true) end
+                pcall(memPut, s.r.rec.name, s.d.st, s.d.off, nil)  -- Adaptive наконец пишет в память
+                s.r.blk = nil
+                if s.d.ci then
+                    local ss = rs_scores(s.r, s.d.st); ss[s.d.ci] = (ss[s.d.ci] or 0) + CAND_W.hit
+                else
+                    local stt = s.r.st[s.d.st] or { inv = false, hit = 0, miss = 0 }
+                    stt.hit = stt.hit + 1; s.r.st[s.d.st] = stt
+                end
+            end
+        end
+    end
+
+    if e and e.damage then
+        local hpLeft = nil
+        local okH, hp = pcall(entity.get_player_health, e.target)
+        if okH and type(hp) == "number" then hpLeft = hp end
+        learnDamage(e.hitbox, e.damage, hpLeft)
+    end
+
+    if not UI.hmEnabled:get() then return end
+    local x, y
+    if e and e.hitbox and e.target then
+        local okH, hp = pcall(entity.get_player_hitbox_position, e.target, e.hitbox)
+        if okH and hp then
+            local okS, sx, sy, on = pcall(render.world_to_screen, hp)
+            if okS and on then x, y = sx, sy end
+        end
+    end
+    if not x then
+        local okS, sw, sh = pcall(render.screen_size)
+        x = (okS and sw or 1920) * 0.5
+        y = (okS and sh or 1080) * 0.5
+    end
+    local obj = table.remove(HM_POOL)
+    if not obj then
+        obj = Drawing.new("Text")
+        obj.Text, obj.Size, obj.Font, obj.Outline = "+", 20, 0, true
+    end
+    obj.Position = vector(x - 6, y - 10)
+    obj.Color = color(255, 255, 255)
+    obj.Transparency = 1
+    obj.Visible = true
+    HM_ACTIVE[#HM_ACTIVE + 1] = { obj = obj, t0 = nowT() }
+end)
+
+client.set_event_callback("aim_miss", function(e)
+    local slot = e and e.target
+    local reason = tostring(e and e.reason or "unknown")
+    AI.rc[reason] = (AI.rc[reason] or 0) + 1
+
+    if slot and RES[slot] then
+        local s = RES[slot]
+        s.misses = s.misses + 1
+        s.consecutiveMisses = s.consecutiveMisses + 1
+        s.lastMissAngle = s.lastApplied
+        s.lastApplied = nil
+        s.lastSeen = clock()
+    end
+
+    local now_ = globals.realtime()
+    while rs_shots[1] and (now_ - rs_shots[1].t) > 3 do table.remove(rs_shots, 1) end
+    local okn, name = pcall(entity.get_player_name, e and e.target)
+    local pick = nil
+    for i, p in ipairs(rs_shots) do
+        if e and e.id ~= nil and p.id == e.id then pick = i; break end
+    end
+    if not pick then
+        for i, p in ipairs(rs_shots) do
+            if okn and p.name == name then pick = i; break end
+        end
+    end
+    if not pick and rs_shots[1] then pick = 1 end
+    if pick then
+        local sh = table.remove(rs_shots, pick)
+		print(string.format("[AI] MISS %s ai=%s src=%s", reason, tostring(sh.own and sh.d ~= nil), sh.d and sh.d.src or "-"))
+                if sh.r then
+            if reason == "resolver" then
+                if sh.r.x then sh.r.x.pm = sh.r.x.pm + 1 end
+                if not sh.r.own then sh.r.bmiss = sh.r.bmiss + 1 end
+            end
+            if not sh.own and reason == "resolver" and sh.ry and sh.yaw and rsCfg.ai then
+                local off = wrap180(sh.yaw - sh.ry)
+                if math.abs(off) > 5 and math.abs(off) <= CAND_W.omax then
+                    sh.r.aib = sh.r.aib or {}
+                    local k = AI.bin(sh.st, off, sh.dbi)
+                    sh.r.aib[k] = clamp((sh.r.aib[k] or 0) - 0.8, -4, 4)
+                    local blk = sh.r.blk or {}; sh.r.blk = blk
+                    blk[#blk + 1] = { o = off, e = globals.realtime() + 6 }
+                    if #blk > 6 then table.remove(blk, 1) end
+                    AI.dirty = true
+                end
+            end
+            if sh.own and sh.d then
+                sh.r.omiss = sh.r.omiss + 1
+                if reason == "resolver" then
+                    if sh.d.ci then
+                        local ss = rs_scores(sh.r, sh.d.st); ss[sh.d.ci] = (ss[sh.d.ci] or 0) + CAND_W.miss
+                    else
+                        local stt = sh.r.st[sh.d.st] or { inv = false, hit = 0, miss = 0 }
+                        stt.miss = stt.miss + 1; sh.r.st[sh.d.st] = stt
+                    end
+                    if rsCfg.ai and sh.d.af then AI.learn(sh.r, sh.d, 0) end
+                    if rsCfg.ai then AI.learnAll(sh.r, sh.d, sh.d.st, sh.d.off, false) end
+                    local blk = sh.r.blk or {}; sh.r.blk = blk
+                    blk[#blk + 1] = { o = sh.d.off, e = globals.realtime() + 6 }
+                    if #blk > 6 then table.remove(blk, 1) end
+                end
+            end
+        end
+    end
+
+    if reason == "resolver" and okn and name and rsCfg.persistMemory then
+        local s = RES[slot]
+        if s then
+            local st = nil
+            for _, rr in pairs(rs) do
+                if rr.ent == (e and e.target) then st = rr.rec and rr.rec.state; break end
+            end
+            pcall(memForget, name, st or "stand", s.lastMissAngle)
+        end
+    end
+end)
+
+client.set_event_callback("round_start", function()
+    RES = {}; lastPrioritySig = ""
+    pcall(plist.reset_all)
+    aaClearCache()
+    for k in pairs(rs) do
+        rs[k].applied = false
+        rs[k].own = false
+        rs[k].bmiss = 0
+        rs[k].omiss = 0
+    end
+    for k in pairs(btHistory) do btHistory[k] = nil end
+end)
+
+-- ============================================================
+-- PAINT
+-- ============================================================
+client.set_event_callback("paint", function()
+    local okD, eD = pcall(PK.draw)
+    if not okD and not PK.derr then PK.derr = true; print("[PEEK] draw error: " .. tostring(eD)) end
+    if UI.rDebug:get() and rsCfg.ai then
+        local okT, tg = pcall(rage.get_target)
+        local rr = okT and tg and tg.player and rs_find(tg.player)
+        aaHudText.Visible = true
+        aaHudText.Text = string.format("AI n:%d | %s %+.0f | own:%s | %.0fst | miss b%d o%d | spread:%d res:%d",
+            AI.n, rr and rr.d and rr.d.src or "-", rr and rr.d and rr.d.off or 0,
+            tostring(rr and rr.own), rr and rr.dist or 0, rr and rr.bmiss or 0, rr and rr.omiss or 0,
+            AI.rc.spread or 0, AI.rc.resolver or 0)
+    else aaHudText.Visible = false end
+    local now = clock()
+
+    pcall(memSave, false)
+    pcall(AI.save, false)
+
+    for i = #HM_ACTIVE, 1, -1 do
+        local m = HM_ACTIVE[i]
+        local el = now - m.t0
+        if el >= 0.8 then
+            m.obj.Visible = false; table.insert(HM_POOL, m.obj)
+            HM_ACTIVE[i] = HM_ACTIVE[#HM_ACTIVE]; HM_ACTIVE[#HM_ACTIVE] = nil
+        else
+            m.obj.Transparency = 1 - (el / 0.8)
+            m.obj.Position = vector(m.obj.Position.X, m.obj.Position.Y - 0.5)
+        end
+    end
+
+    if now - chamsT > 0.5 then
+        chamsT = now
+        local wantChams = UI.exChams:get()
+        if wantChams ~= chamsApplied then
+            if wantChams then
+                pcall(chams.set_enabled, true)
+                pcall(chams.override_visible, color(80, 220, 255), "Neon", 0.1)
+                pcall(chams.override_occluded, color(255, 60, 60), "Neon", 0.0)
+            else pcall(chams.clear_overrides) end
+            chamsApplied = wantChams
+        end
+    end
+
+    wmText.Visible = true
+    if UI.seedHud:get() then
+        if now - lastSeedT > 0.1 then
+            local okS, sd = pcall(weapon.get_seed); lastSeed = okS and sd or 0
+            lastSeedT = now
+        end
+        seedText.Visible = true
+        seedText.Text = string.format("Spread Seed: %d", lastSeed)
+        seedText.Color = (lastSeed == 1 or lastSeed == 256) and color(0, 255, 0) or color(255, 255, 255)
+    else seedText.Visible = false end
+
+    if UI.rDebug:get() then
+        dbgText.Visible = true
+        local sw, sh = render.screen_size()
+        dbgText.Position = vector(sw*0.5, sh - 100)
+        local invCache = aaCache["inverter"] or "none"
+        local btApplied = false
+        for _, s in pairs(RES) do
+            if s.btApplied then btApplied = true; break end
+        end
+        dbgText.Text = string.format(
+            "v28.6 | tick:%d | slow:%d | %.1fms | man:%s | bt:%s | inv:%s",
+            perf.loadTick, perf.slowLevel, perf.tickDur * 1000,
+            tostring(aaCache.manualVal or "nil"),
+            btApplied and "Y" or "N", tostring(invCache)
+        )
+    else dbgText.Visible = false end
+
+    if perf.slowLevel > 0 then
+        rsHudText.Visible = true
+        rsHudText.Position = vector(20, 112)
+        rsHudText.Text = string.format("SLOW: %d (%.1fms)", perf.slowLevel, perf.tickDur * 1000)
+        rsHudText.Color = Color3.fromRGB(255, 180, 50)
+    else
+        rsHudText.Visible = false
+    PK.draw()
+    end
+end)
+
+client.set_event_callback("shutdown", function()
+    pcall(memSave, true)
+    pcall(AI.save, true)
+    aaClearCache()
+    hcCache = {}
+    nearestCache = { t = 0, pos = nil }
+    freestandCache = { t = 0, side = 1 }
+    for k in pairs(btHistory) do btHistory[k] = nil end
+
+    for i = #HM_ACTIVE, 1, -1 do HM_ACTIVE[i].obj:Remove() end
+    for _, obj in ipairs(HM_POOL) do obj:Remove() end
+    HM_ACTIVE, HM_POOL = {}, {}
+    pcall(aa.override_show_fake, false)
+    pcall(chams.clear_overrides)
+    pcall(aa.reset)
+    pcall(plist.reset_all)
+    pcall(rage.override_hitchance, nil)
+    pcall(clantag.reset)
+    pcall(rage.override_enabled, true)
+    PK.reset(true)
+    if isStopping then
+        local ok, lp = pcall(entity.get_local_player)
+        local hum = ok and lp and lp.Character and lp.Character:FindFirstChildOfClass("Humanoid")
+        if hum then hum.WalkSpeed = walkSpeedOrig end
+    end
+    render.clear()
+    wmText:Remove(); dbgText:Remove(); seedText:Remove(); rsHudText:Remove(); aaHudText:Remove()
+end)
+
+print("[v28.6] all events registered, script ready")
+
+task.spawn(function()
+    task.wait(2)
+    pcall(notify, "🧡ConeLove🧡.lua v28.6", "Register Limit fixed + OMEGA updated", 3, false)
+end)
